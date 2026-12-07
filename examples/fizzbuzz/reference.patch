@@ -1,0 +1,83 @@
+diff --git a/fizzbuzz.py b/fizzbuzz.py
+new file mode 100644
+index 0000000..3c1e549
+--- /dev/null
++++ b/fizzbuzz.py
+@@ -0,0 +1,40 @@
++"""Print the FizzBuzz sequence from 1 to N."""
++import sys
++
++USAGE = "usage: python3 fizzbuzz.py N  (N is a non-negative integer)"
++
++
++def fizzbuzz(n):
++    """Return the FizzBuzz entries for 1..n."""
++    out = []
++    for i in range(1, n + 1):
++        if i % 15 == 0:
++            out.append("FizzBuzz")
++        elif i % 3 == 0:
++            out.append("Fizz")
++        elif i % 5 == 0:
++            out.append("Buzz")
++        else:
++            out.append(str(i))
++    return out
++
++
++def main(argv):
++    if len(argv) != 1:
++        print("error: expected exactly one argument N\n" + USAGE, file=sys.stderr)
++        return 2
++    try:
++        n = int(argv[0])
++    except ValueError:
++        print("error: N must be an integer, got {!r}\n{}".format(argv[0], USAGE), file=sys.stderr)
++        return 2
++    if n < 0:
++        print("error: N must not be negative\n" + USAGE, file=sys.stderr)
++        return 2
++    for line in fizzbuzz(n):
++        print(line)
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1:]))
+diff --git a/test_fizzbuzz.py b/test_fizzbuzz.py
+new file mode 100644
+index 0000000..5541916
+--- /dev/null
++++ b/test_fizzbuzz.py
+@@ -0,0 +1,31 @@
++import subprocess
++import sys
++import unittest
++
++from fizzbuzz import fizzbuzz
++
++
++class FizzBuzzTest(unittest.TestCase):
++    def test_numbers(self):
++        self.assertEqual(fizzbuzz(2), ["1", "2"])
++
++    def test_fizz_buzz_fizzbuzz(self):
++        seq = fizzbuzz(15)
++        self.assertEqual(seq[2], "Fizz")
++        self.assertEqual(seq[4], "Buzz")
++        self.assertEqual(seq[14], "FizzBuzz")
++
++    def test_zero(self):
++        self.assertEqual(fizzbuzz(0), [])
++
++    def test_invalid_input_exits_nonzero(self):
++        for args in ([], ["abc"], ["-1"]):
++            p = subprocess.run([sys.executable, "fizzbuzz.py"] + args, stdout=subprocess.PIPE,
++                               stderr=subprocess.PIPE, universal_newlines=True)
++            self.assertNotEqual(p.returncode, 0)
++            self.assertIn("error", p.stderr)
++            self.assertNotIn("Traceback", p.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()

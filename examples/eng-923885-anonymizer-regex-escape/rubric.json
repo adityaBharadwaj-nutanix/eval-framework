@@ -1,0 +1,91 @@
+{
+  "schema": "evalfw.rubric/1",
+  "title": "ENG-923885: anonymizer must mask entity names containing regex metacharacters",
+  "pass_threshold": 70,
+  "requirements": [
+    {
+      "id": "R1",
+      "criterion": "Protection domain, storage container, storage pool, CVM host, hypervisor host and VM names containing characters such as ( ) [ ] + * . are masked with their usual replacement text.",
+      "weight": 3,
+      "type": "behaves",
+      "gate": true,
+      "check": {
+        "cmd": "/bin/python3.11 \"$EVALFW_VERIFY_DIR/check_anonymizer.py\" literals",
+        "timeout_s": 120,
+        "baseline": "fail"
+      }
+    },
+    {
+      "id": "R2",
+      "criterion": "A cluster name containing regex metacharacters is masked as '#### <cluster id>'.",
+      "weight": 1,
+      "type": "behaves",
+      "check": {
+        "cmd": "/bin/python3.11 \"$EVALFW_VERIFY_DIR/check_anonymizer.py\" cluster_name",
+        "timeout_s": 120,
+        "baseline": "fail"
+      }
+    },
+    {
+      "id": "R3",
+      "criterion": "On Prism Central, PE cluster names returned by get_pc_config() that contain regex metacharacters are masked.",
+      "weight": 1,
+      "type": "behaves",
+      "check": {
+        "cmd": "/bin/python3.11 \"$EVALFW_VERIFY_DIR/check_anonymizer.py\" pc",
+        "timeout_s": 120,
+        "baseline": "fail"
+      },
+      "notes": "The check runs the real get_pc_config() against a faked IDF response, so escaping the PE names inside get_pc_config() or where its result is merged are both accepted. (Rev 2: rev 1 mocked get_pc_config() itself and wrongly failed fixes that escape inside it.)"
+    },
+    {
+      "id": "R4",
+      "criterion": "VM names containing '||' are masked and no longer inflate the output (unrelated text is left unchanged).",
+      "weight": 2,
+      "type": "behaves",
+      "check": {
+        "cmd": "/bin/python3.11 \"$EVALFW_VERIFY_DIR/check_anonymizer.py\" pathological",
+        "timeout_s": 120,
+        "baseline": "fail"
+      }
+    },
+    {
+      "id": "R5",
+      "criterion": "Existing anonymization rules are unchanged: user names, passwords, container_name, domain, VM file paths, CVM/host/other IP masking, hyphenated IPs, and plain entity names.",
+      "weight": 2,
+      "type": "behaves",
+      "prereqs": ["R1"],
+      "check": {
+        "cmd": "/bin/python3.11 \"$EVALFW_VERIFY_DIR/check_anonymizer.py\" existing",
+        "timeout_s": 120,
+        "baseline": "pass"
+      },
+      "notes": "Guards against escaping every config key, which breaks the hand-written patterns. Prerequisite on R1 so an empty change cannot score it."
+    },
+    {
+      "id": "R6",
+      "criterion": "Regression tests were added to serviceability_lib/serviceability/pytest/anonymize_output_test.py that assert names containing regex metacharacters are masked, across several entity types.",
+      "weight": 2,
+      "type": "implemented",
+      "notes": "Read the added tests. They normally cannot run here (generated *_pb2 modules missing); grade whether they would assert the right behaviour and fail on the old code. Tests that cover a single entity type, or only check that no exception is raised, are partially_met."
+    },
+    {
+      "id": "R7",
+      "criterion": "Only the literal, cluster-derived names are matched literally; the hand-written regex patterns remain regular expressions.",
+      "weight": 1,
+      "type": "implemented",
+      "prereqs": ["R1"],
+      "notes": "Read the diff. Escaping at insertion (as in the reference) or keeping literal names in a separate structure are both fine. Blanket escaping of all keys is not_met even if some checks pass."
+    }
+  ],
+  "preferences": [
+    {
+      "id": "P1",
+      "criterion": "The silent bare-except fallback in __setup_anonymization that re.escape()s patterns failing to compile is replaced by explicit handling (for example logging the error)."
+    },
+    {
+      "id": "P2",
+      "criterion": "The change is limited to anonymize_output.py and its test file."
+    }
+  ]
+}

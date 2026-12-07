@@ -1,0 +1,185 @@
+diff --git a/serviceability_lib/serviceability/py/serviceability/lib/anonymize_output.py b/serviceability_lib/serviceability/py/serviceability/lib/anonymize_output.py
+index 6beefd26b01a..29845f9667c3 100644
+--- a/serviceability_lib/serviceability/py/serviceability/lib/anonymize_output.py
++++ b/serviceability_lib/serviceability/py/serviceability/lib/anonymize_output.py
+@@ -81,7 +81,7 @@ class AnonymizeOutput:
+         "Cluster Name[^\\s]+": "Cluster Name : ####",
+         "Cluster Ips : [^\\s]+" : "Cluster Ips: ####",
+         "ntp_server_list: [^\\s]+" : "ntp_server_list: ####",
+-        str(encode_to_str(utils.cluster_name())) : "#### %s" % utils.cluster_id(),
++        re.escape(str(utils.cluster_name())) : "#### %s" % utils.cluster_id(),
+         "nfs_file_name: [^\\s]+" : "nfs_file_name: ####",
+         "parent_nfs_file_name_hint: [^\\s]+" : (
+             "parent_nfs_file_name_hint: ####"),
+@@ -103,38 +103,39 @@ class AnonymizeOutput:
+         WARN(f"Unable to get pds for cluster: {e}")
+       if pds:
+         for i in range(len(pds)):
+-          config[str(pds[i])] = "Protection Domain" + str(i)
++          config[re.escape(str(pds[i]))] = "Protection Domain" + str(i)
+ 
+       container_names = utils.get_container_names()
+       if container_names:
+         for i in range(len(container_names)):
+-          config[str(container_names[i])] = "Storage Container" + str(i)
++          config[re.escape(str(container_names[i]))] = "Storage Container" + str(i)
+ 
+       sp_names = utils.get_storage_pool_names()
+       if sp_names:
+         for i in range(len(sp_names)):
+-          config[str(sp_names[i])] = "Storage Pool" + str(i)
++          config[re.escape(str(sp_names[i]))] = "Storage Pool" + str(i)
+ 
+       cvm_host_names = ncc_utils.get_cvm_host_names()
+       if cvm_host_names:
+         for i in range(len(cvm_host_names)):
+-          config[str(cvm_host_names[i])] = "CVM Host" + str(i)
++          config[re.escape(str(cvm_host_names[i]))] = "CVM Host" + str(i)
+ 
+       host_names, vm_names = ncc_utils.get_vm_hypervisor_host_names()
+       if host_names:
+         for i in range(len(host_names)):
+-          config[str(host_names[i])] = "Host" + str(i)
++          config[re.escape(str(host_names[i]))] = "Host" + str(i)
+ 
+       if vm_names:
+         for i in range(len(vm_names)):
+-          config[str(vm_names[i])] = "VM" + str(i)
++          config[re.escape(str(vm_names[i]))] = "VM" + str(i)
+ 
+       if utils.is_prism_central_vm():
+         pc_anon_config = self.get_pc_config()
+         INFO("PC anonymization config is:%s\n" %(pc_anon_config))
+-        # Add the keys and values of PC config as well.
++        # Add the keys and values of PC config as well. The keys are literal
++        # cluster names, so escape them before they are used as regexes.
+         for unanon_regex, anon_text in pc_anon_config.items():
+-          config[unanon_regex] = anon_text
++          config[re.escape(unanon_regex)] = anon_text
+       self.__config_data = config
+     self.__setup_anonymization()
+ 
+@@ -297,17 +298,13 @@ class AnonymizeOutput:
+     bkplane_cvm_ips = []
+     bkplane_host_ips = []
+     bkplane_subnet = []
+-    compiled = ""
+     for regex in self.__config_data:
+       try:
+-          compiled = re.compile(regex)
+-          combined_regex_list.append(regex)
+-      except:
+-          escaped_regex = re.escape(regex)
+-          combined_regex_list.append(escaped_regex)
+-          compiled = re.compile(escaped_regex)
+-      finally:
+-          self.__compiled_regex[compiled] = self.__config_data[regex]
++        compiled = re.compile(regex)
++        combined_regex_list.append(regex)
++        self.__compiled_regex[compiled] = self.__config_data[regex]
++      except Exception as e:
++        ERROR(f"Exception while compiling {regex}: {e}")
+     bkplane_cvm_ips = utils.get_backplane_cvm_ips()
+     bkplane_host_ips = utils.get_backplane_host_ips()
+     bkplane_subnet = utils.get_backplane_subnet()
+diff --git a/serviceability_lib/serviceability/pytest/anonymize_output_test.py b/serviceability_lib/serviceability/pytest/anonymize_output_test.py
+index 08b111762938..de9ec7a767b8 100644
+--- a/serviceability_lib/serviceability/pytest/anonymize_output_test.py
++++ b/serviceability_lib/serviceability/pytest/anonymize_output_test.py
+@@ -210,6 +210,96 @@ class AnonymizeOutputTest(unittest.TestCase):
+     anonymizer = AnonymizeOutput()
+     self._test_string_anonymization(anonymizer, TEST_CASES_PY3)
+ 
++  # Regression test for ENG-923885: entity names (PD/container/storage pool/
++  # host/VM/cluster) that contain regex metacharacters which compile into a
++  # valid but wrong pattern (e.g. "vm-prod(01)", "sp*pool") used to slip past
++  # the compile-time fallback and stay un-anonymized. After re.escape() is
++  # applied to these literal names at insertion, they must be masked as
++  # literals.
++  @patch("cerebro.exports.data_protection_utils.get_pds_for_cluster",
++         return_value=["pd(main)"])
++  @patch("serviceability.interface.utils.get_container_names",
++         return_value=["ctr.data+bak"])
++  @patch("serviceability.interface.utils.get_storage_pool_names",
++         return_value=["sp*pool"])
++  @patch("util.ncc.ncc_utils.cluster_utils.get_cvm_host_names",
++         return_value=["cvm(host)"])
++  @patch("util.ncc.ncc_utils.cluster_utils.get_vm_hypervisor_host_names",
++         return_value=[["hyper+visor"], ["vm-prod(01)"]])
++  @patch("serviceability.interface.utils.get_backplane_cvm_ips", return_value=IPS['bplane_cvm'])
++  @patch("serviceability.interface.utils.get_backplane_host_ips", return_value=IPS['bplane_host'])
++  @patch("serviceability.interface.utils.get_backplane_subnet", return_value=IPS['bplane_subnet'])
++  @patch("serviceability.interface.utils.svm_external_ips", return_value=IPS['cvm'])
++  @patch("serviceability.interface.utils.host_ips", return_value=IPS['host'])
++  @patch("serviceability.interface.utils.ipmi_ips", return_value=IPS['ipmi'])
++  @patch("serviceability.interface.utils.pc_cvm_ips", return_value=[])
++  @patch("serviceability.interface.utils.pc_host_ips", return_value=[])
++  @patch("serviceability.interface.utils.get_pc_ipmi_ips", return_value=[])
++  @patch("serviceability.interface.utils.is_prism_central_vm", return_value=False)
++  @patch("serviceability.interface.utils.cluster_id", return_value=CLUSTER_ID)
++  @patch("serviceability.interface.utils.cluster_name", return_value="cl(name)")
++  def test_special_char_name_masking_cvm(self, *args):
++    anonymizer = AnonymizeOutput()
++    special_pairs = [
++      StringTestCase(TEMPLATE.format(sensitive), TEMPLATE.format(masked))
++      for sensitive, masked in [
++        ("pd(main)", "Protection Domain0"),
++        ("ctr.data+bak", "Storage Container0"),
++        ("sp*pool", "Storage Pool0"),
++        ("cvm(host)", "CVM Host0"),
++        ("hyper+visor", "Host0"),
++        ("vm-prod(01)", "VM0"),
++        ("cl(name)", "#### %s" % CLUSTER_ID),
++      ]
++    ]
++    self._test_string_anonymization(anonymizer, special_pairs)
++
++  # Regression test for ENG-923885 on the Prism Central code path: a mocked
++  # get_pc_config returns an anonymization key containing regex metacharacters.
++  # The PC config keys are escaped when merged into the config in __init__, so
++  # they must be masked as literals. Also asserts the cluster name is masked.
++  @patch("cerebro.exports.data_protection_utils.get_pds_for_cluster",
++         return_value=["pd(main)"])
++  @patch("serviceability.interface.utils.get_container_names",
++         return_value=["ctr.data+bak"])
++  @patch("serviceability.interface.utils.get_storage_pool_names",
++         return_value=["sp*pool"])
++  @patch("util.ncc.ncc_utils.cluster_utils.get_cvm_host_names",
++         return_value=["cvm(host)"])
++  @patch("util.ncc.ncc_utils.cluster_utils.get_vm_hypervisor_host_names",
++         return_value=[["hyper+visor"], ["vm-prod(01)"]])
++  @patch("serviceability.interface.utils.get_backplane_cvm_ips", return_value=IPS['bplane_cvm'])
++  @patch("serviceability.interface.utils.get_backplane_host_ips", return_value=IPS['bplane_host'])
++  @patch("serviceability.interface.utils.get_backplane_subnet", return_value=IPS['bplane_subnet'])
++  @patch("serviceability.interface.utils.svm_external_ips", return_value=IPS['cvm'][:1])
++  @patch("serviceability.interface.utils.host_ips", return_value=[])
++  @patch("serviceability.interface.utils.ipmi_ips", return_value=[])
++  @patch("serviceability.interface.utils.pc_cvm_ips", return_value=IPS['cvm'][1:] + IPS['bplane_cvm'])
++  @patch("serviceability.interface.utils.pc_host_ips", return_value=IPS['host'])
++  @patch("serviceability.interface.utils.get_pc_ipmi_ips", return_value=IPS['ipmi'])
++  @patch("serviceability.interface.utils.is_prism_central_vm", return_value=True)
++  @patch("serviceability.interface.utils.cluster_id", return_value=CLUSTER_ID)
++  @patch("serviceability.interface.utils.cluster_name", return_value="cl(name)")
++  @patch.object(AnonymizeOutput, "get_pc_config")
++  def test_special_char_name_masking_pcvm(self, get_pc_config, *args):
++    # PC anonymization config whose key carries regex metacharacters.
++    get_pc_config.return_value = {"pc(cluster)+1": "#### PC_MOCK_UUID"}
++    anonymizer = AnonymizeOutput()
++    special_pairs = [
++      StringTestCase(TEMPLATE.format(sensitive), TEMPLATE.format(masked))
++      for sensitive, masked in [
++        ("pd(main)", "Protection Domain0"),
++        ("ctr.data+bak", "Storage Container0"),
++        ("sp*pool", "Storage Pool0"),
++        ("cvm(host)", "CVM Host0"),
++        ("hyper+visor", "Host0"),
++        ("vm-prod(01)", "VM0"),
++        ("cl(name)", "#### %s" % CLUSTER_ID),
++        ("pc(cluster)+1", "#### PC_MOCK_UUID"),
++      ]
++    ]
++    self._test_string_anonymization(anonymizer, special_pairs)
++
+   @patch("cerebro.exports.data_protection_utils.get_pds_for_cluster",
+          return_value=["custom_pd0", "custom_pd1ü"])
+   @patch("serviceability.interface.utils.get_container_names",

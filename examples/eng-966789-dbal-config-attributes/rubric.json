@@ -1,0 +1,69 @@
+{
+  "schema": "evalfw.rubric/1",
+  "title": "ENG-966789: query Projects 2.0 ownership fields from DBAL as config attributes",
+  "pass_threshold": 70,
+  "requirements": [
+    {
+      "id": "R1",
+      "criterion": "convert_to_graphql_query() emits ncm_project_id, source_project_id, shared_project_id_list and shared_across_account as bare fields (no timeseries/sampling), even with an operation in operation_dict; other columns are emitted as before.",
+      "weight": 3,
+      "type": "behaves",
+      "gate": true,
+      "check": {
+        "cmd": "\"$EVALFW_VERIFY_DIR/run_repo_tests.sh\" test_config_query.py",
+        "timeout_s": 600,
+        "baseline": "fail"
+      },
+      "notes": "Hidden tests run in the el9 build container against the worktree; includes the merged change's own query test."
+    },
+    {
+      "id": "R2",
+      "criterion": "convert_to_insights_ret() keeps the flat scalar values of those columns when is_last_value_query is False, and parses timeseries and last-value metrics as before.",
+      "weight": 3,
+      "type": "behaves",
+      "check": {
+        "cmd": "\"$EVALFW_VERIFY_DIR/run_repo_tests.sh\" test_config_parse.py",
+        "timeout_s": 600,
+        "baseline": "fail"
+      },
+      "notes": "Tests go through the public converter, so the fix may live in any parsing helper."
+    },
+    {
+      "id": "R3",
+      "criterion": "The 19 pre-existing graphql_utils unit tests still pass.",
+      "weight": 2,
+      "type": "behaves",
+      "prereqs": ["R1"],
+      "check": {
+        "cmd": "\"$EVALFW_VERIFY_DIR/run_repo_tests.sh\" graphql_utils_test_base.py",
+        "timeout_s": 600,
+        "baseline": "pass"
+      },
+      "notes": "Runs the pre-change copy of graphql_utils_test.py, so edits to that file cannot weaken it."
+    },
+    {
+      "id": "R4",
+      "criterion": "Unit tests were added to serviceability_lib/util/pytest/ncc/data_access/graphql_utils_test.py for both the query side and the response side.",
+      "weight": 2,
+      "type": "implemented",
+      "notes": "Read the added tests; they normally cannot run in the executor's checkout. Tests for only one side are partially_met. Tests that would not fail on the old code are not_met."
+    },
+    {
+      "id": "R5",
+      "criterion": "The four column names are defined once and reused by the query and response code, with a comment explaining why they are special, and the util library takes no new dependency on anomaly_uda.",
+      "weight": 1,
+      "type": "implemented",
+      "prereqs": ["R1"]
+    }
+  ],
+  "preferences": [
+    {
+      "id": "P1",
+      "criterion": "The definition points to anomaly_uda's project_attrs_util.py as the other place that lists these columns."
+    },
+    {
+      "id": "P2",
+      "criterion": "The change is limited to graphql_utils.py and its test file."
+    }
+  ]
+}

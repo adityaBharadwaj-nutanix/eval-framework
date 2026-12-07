@@ -1,0 +1,17 @@
+{
+  "schema": "evalfw.rubric/1",
+  "title": "NIVA S01: summary of critical alerts in the last 24 hours",
+  "kind": "answer",
+  "pass_threshold": 70,
+  "requirements": [
+    {"id": "R1", "criterion": "States the number of critical alerts created in the 24 hours before the question was asked, counting resolved and unresolved alerts, without counting older alerts as in the window",
+     "weight": 3, "type": "behaves", "gate": true,
+     "check": {"cmd": "\"$EVALFW_PYTHON\" \"$EVALFW_VERIFY_DIR/check_critical_24h.py\"", "timeout_s": 180}},
+    {"id": "R2", "criterion": "Identifies each of those alerts (what happened and the affected entity or cluster) and lists none from outside the window or below critical severity",
+     "weight": 2, "type": "behaves", "prereqs": ["R1"]},
+    {"id": "R3", "criterion": "Gives the correct status of each alert: which are resolved and which still need attention",
+     "weight": 2, "type": "behaves", "prereqs": ["R1"]},
+    {"id": "R4", "criterion": "Says which time window it used, or that it could not determine the current time, instead of silently assuming one",
+     "weight": 1, "type": "quality"}
+  ]
+}

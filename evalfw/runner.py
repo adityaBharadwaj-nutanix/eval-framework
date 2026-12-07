@@ -1,0 +1,473 @@
+"""End-to-end eval pipeline: workspace -> executor -> evidence -> judge -> score -> report."""
+
+from __future__ import annotations
+
+import difflib
+import shutil
+import sys
+import time
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from evalfw import checks as checksmod
+from evalfw import workspace as wsmod
+from evalfw.harness import get_harness
+from evalfw.harness.base import (
+    OUTPUT_ANSWER,
+    OUTPUT_WORKSPACE,
+    STARTUP_ERROR,
+    Harness,
+    HarnessError,
+    ModelSpec,
+    SessionConfig,
+    ToolCall,
+    TurnResult,
+)
+from evalfw.judge import JudgeContext, JudgeOutcome, run_judge
+from evalfw.report import render_markdown
+from evalfw.rubric import score_rubric
+from evalfw.scoring import DEFAULT_PASS_THRESHOLD, compute_score
+from evalfw.task import Task, visibility_warning
+from evalfw.util import log, short_summary, slugify, task_title, utc_now_iso, write_json, write_text
+
+JUDGE_HARNESS = "cursor"
+
+EXECUTOR_PREAMBLE = """\
+You are working autonomously and non-interactively: nobody can answer questions during this run.
+Make reasonable assumptions where needed (state them in your final message) and carry the task
+through to completion. Your working directory is `{cwd}`.
+
+"""
+
+# Executor metrics the judge may see (never the model, provider or harness).
+JUDGE_SAFE_METRICS = ("pc_api_calls", "pc_api_status", "pc_api_writes", "write_attempts", "read_only_rejections",
+                      "tool_errors", "terminal_reason", "leak_signals")
+
+EXIT_OK = 0
+EXIT_CONFIG = 2
+EXIT_NO_SCORE = 3
+EXIT_INTERRUPTED = 130
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclass
+class EvalConfig:
+    prompt_path: Path
+    expected_path: Path | None
+    harness: str
+    model: ModelSpec
+    judge_model: ModelSpec
+    workspace: Path
+    out_root: Path
+    user_weight: float
+    pass_threshold: float | None  # None: rubric's pass_threshold, else the default
+    timeout_s: float
+    judge_timeout_s: float
+    carry_uncommitted: bool = True
+    keep_workspace: bool = False
+    setting_sources: list[str] | None = None
+    preamble: bool = True
+    validate_models: bool = True
+    task: Task | None = None
+    pc_host: str | None = None  # niva-agent: the Prism Central under test (PC_HOST)
+    output_kind: str = OUTPUT_WORKSPACE  # set from the harness
+
+    @property
+    def threshold(self) -> float:
+        if self.pass_threshold is not None:
+            return self.pass_threshold
+        if self.task is not None and self.task.rubric.pass_threshold is not None:
+            return self.task.rubric.pass_threshold
+        return DEFAULT_PASS_THRESHOLD
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "harness": self.harness,
+            "model": self.model.label(),
+            "judge_harness": JUDGE_HARNESS,
+            "judge_model": self.judge_model.label(),
+            "prompt_path": str(self.prompt_path),
+            "expected_path": str(self.expected_path) if self.expected_path else None,
+            "task_dir": str(self.task.dir) if self.task else None,
+            "rubric_hash": self.task.rubric.hash if self.task else None,
+            "scoring_mode": "rubric" if self.task else "free",
+            "workspace": str(self.workspace),
+            "user_weight": None if self.task else self.user_weight,
+            "pass_threshold": self.threshold,
+            "timeout_s": self.timeout_s,
+            "judge_timeout_s": self.judge_timeout_s,
+            "carry_uncommitted": self.carry_uncommitted,
+            "keep_workspace": self.keep_workspace,
+            "setting_sources": self.setting_sources,
+            "executor_preamble": self.preamble,
+            "output_kind": self.output_kind,
+            **({"pc_host": self.pc_host} if self.pc_host else {}),
+        }
+
+
+@dataclass
+class _State:
+    cfg: EvalConfig
+    run_id: str
+    run_dir: Path
+    title: str
+    expected_text: str | None
+    status: str = "running"
+    error: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    ws: wsmod.Workspace | None = None
+    exec_turn: TurnResult | None = None
+    asked_at: str | None = None
+    answered_at: str | None = None
+    changes: wsmod.Changes | None = None
+    judge: JudgeOutcome | None = None
+    side_effects: dict[str, Any] | None = None
+    checks: list[checksmod.CheckResult] = field(default_factory=list)
+    check_side_effects: list[str] = field(default_factory=list)
+    score: dict[str, Any] | None = None
+    started: float = field(default_factory=time.monotonic)
+    created_at: str = field(default_factory=utc_now_iso)
+
+
+# ---------------------------------------------------------------------------
+
+
+def _read_inputs(cfg: EvalConfig) -> tuple[str, str | None, list[str]]:
+    warnings: list[str] = []
+    if not cfg.prompt_path.is_file():
+        raise ConfigError(f"prompt file not found: {cfg.prompt_path}")
+    prompt = cfg.prompt_path.read_text(encoding="utf-8")
+    if not prompt.strip():
+        raise ConfigError(f"prompt file is empty: {cfg.prompt_path}")
+    expected = None
+    if cfg.expected_path is not None:
+        if not cfg.expected_path.is_file():
+            raise ConfigError(f"expected-outcomes file not found: {cfg.expected_path}")
+        expected = cfg.expected_path.read_text(encoding="utf-8")
+        if not expected.strip():
+            warnings.append("expected-outcomes file is empty; the judge derives all expectations")
+            expected = None
+    return prompt, expected, warnings
+
+
+def _check_model(harness: Harness, model: ModelSpec, role: str) -> None:
+    try:
+        models = harness.list_models()
+    except Exception as e:  # noqa: BLE001 - validation is best effort
+        log(f"could not list {harness.name} models to validate {model.id!r}: {e}")
+        return
+    if not models:
+        return
+    ids = [m["id"] for m in models]
+    if model.id in ids:
+        return
+    close = difflib.get_close_matches(model.id, ids, n=5, cutoff=0.4)
+    hint = f" Did you mean: {', '.join(close)}?" if close else ""
+    raise ConfigError(
+        f"{role} model {model.id!r} is not available on harness {harness.name!r}.{hint} "
+        f"Run `evalfw models --harness {harness.name}` to list models."
+    )
+
+
+def run_eval(cfg: EvalConfig) -> tuple[int, Path | None]:
+    try:
+        prompt, expected, warnings = _read_inputs(cfg)
+        repo_root = wsmod.resolve_repo(cfg.workspace)[0]  # fail fast before any API call or run dir
+        if cfg.task is not None:
+            hint = visibility_warning(cfg.task, repo_root)
+            if hint:
+                warnings.append(hint)
+                log(hint, tag="warning", force=True)
+        harness = get_harness(cfg.harness)
+        judge_harness = get_harness(JUDGE_HARNESS)
+        harness.bind_workspace(cfg.workspace)
+        cfg.output_kind = harness.output_kind
+        if harness.output_kind == OUTPUT_ANSWER:
+            cfg.preamble = False  # the question goes in exactly as a user would type it
+        if cfg.task is not None:
+            want = "answer" if harness.output_kind == OUTPUT_ANSWER else "code"
+            if cfg.task.rubric.kind != want:
+                raise ConfigError(
+                    f"rubric kind is {cfg.task.rubric.kind!r} but harness {harness.name!r} produces "
+                    + ("an answer, not a code change: set \"kind\": \"answer\" in rubric.json"
+                       if want == "answer" else "a code change: this task is for a conversational agent (e.g. niva-agent)")
+                )
+        harness.preflight()
+        judge_harness.preflight()
+        if cfg.validate_models:
+            _check_model(harness, cfg.model, "executor")
+            _check_model(judge_harness, cfg.judge_model, "judge")
+    except (ConfigError, HarnessError, wsmod.WorkspaceError, ValueError) as e:
+        log(str(e), tag="error", force=True)
+        return EXIT_CONFIG, None
+
+    fallback = cfg.prompt_path.stem
+    if cfg.task is not None:
+        fallback = cfg.task.rubric.title if cfg.task.rubric.title != "untitled task" else cfg.task.name
+    title = task_title(prompt, fallback)
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + slugify(title)
+    run_dir = cfg.out_root.expanduser().resolve() / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    st = _State(cfg=cfg, run_id=run_id, run_dir=run_dir, title=title, expected_text=expected, warnings=warnings)
+    write_text(run_dir / "inputs" / "prompt.md", prompt)
+    write_json(run_dir / "run.json", {"run_id": run_id, "created_at": st.created_at, "config": cfg.to_dict()})
+    log(f"run {run_id} -> {run_dir}")
+
+    try:
+        _pipeline(st, harness, judge_harness, prompt)
+    except KeyboardInterrupt:
+        st.status, st.error = "interrupted", "interrupted by user"
+        log("interrupted; writing partial report", tag="error", force=True)
+    except Exception as e:  # noqa: BLE001 - always leave a report behind
+        st.status, st.error = "error", f"{type(e).__name__}: {e}"
+        log(st.error, tag="error", force=True)
+    finally:
+        if st.ws is not None:
+            if cfg.keep_workspace:
+                log(f"workspace kept at {st.ws.path} (remove with: git -C {st.ws.source_root} worktree remove --force {st.ws.path})")
+            else:
+                wsmod.cleanup(st.ws)
+        report_path = _write_report(st)
+
+    if st.status == "interrupted":
+        return EXIT_INTERRUPTED, report_path
+    return (EXIT_OK if st.score else EXIT_NO_SCORE), report_path
+
+
+def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str) -> None:
+    cfg = st.cfg
+
+    # 1. Workspace
+    st.ws = wsmod.prepare(cfg.workspace, st.run_dir / "workspace", carry_uncommitted=cfg.carry_uncommitted)
+    carried = []
+    if st.ws.carried_tracked_changes:
+        carried.append("tracked changes")
+    if st.ws.carried_untracked_files:
+        carried.append(f"{st.ws.carried_untracked_files} untracked files")
+    log(f"worktree ready at {st.ws.path} (baseline {st.ws.baseline[:12]}{'; carried ' + ', '.join(carried) if carried else ''})")
+
+    # 2. Executor (never sees the expected outcomes; they are written to disk only afterwards)
+    exec_dir = st.run_dir / "executor"
+    full_prompt = (EXECUTOR_PREAMBLE.format(cwd=st.ws.agent_cwd) if cfg.preamble else "") + prompt
+    write_text(exec_dir / "sent_prompt.md", full_prompt)
+    log(f"executor: {cfg.harness} / {cfg.model.label()} (timeout {cfg.timeout_s:.0f}s)")
+
+    def on_tool(call: ToolCall) -> None:
+        log(short_summary(call.summary, st.ws.path), tag="executor")
+
+    st.asked_at = utc_now_iso()
+    try:
+        with harness.open_session(
+            SessionConfig(
+                role="executor",
+                cwd=st.ws.agent_cwd,
+                model=cfg.model,
+                transcript_path=exec_dir / "transcript.jsonl",
+                setting_sources=cfg.setting_sources,
+                on_tool_call=on_tool,
+            )
+        ) as session:
+            st.exec_turn = session.send(full_prompt, cfg.timeout_s)
+            write_json(exec_dir / "conversation.json", session.export_conversation())
+    except HarnessError as e:
+        st.exec_turn = TurnResult(status=STARTUP_ERROR, error=str(e))
+    st.answered_at = utc_now_iso()
+    write_json(exec_dir / "result.json", {**st.exec_turn.to_dict(), "started_at": st.asked_at, "finished_at": st.answered_at})
+    write_text(exec_dir / "final_message.md", st.exec_turn.final_text)
+    log(f"executor {st.exec_turn.status} in {st.exec_turn.duration_s:.0f}s" + (f": {st.exec_turn.error}" if st.exec_turn.error else ""))
+
+    # 3. Evidence
+    st.changes = wsmod.capture_changes(st.ws, st.run_dir / "evidence")
+    if st.changes.warning:
+        st.warnings.append(st.changes.warning)
+    commands = [c.to_dict() for c in st.exec_turn.tool_calls if c.kind == "command"]
+    write_json(st.run_dir / "evidence" / "commands.json", commands)
+    log(f"changes: {st.changes.files_changed} files, +{st.changes.insertions}/-{st.changes.deletions}")
+    if st.expected_text is not None:
+        write_text(st.run_dir / "inputs" / "expected.md", st.expected_text)
+
+    if st.exec_turn.status == STARTUP_ERROR:
+        st.status, st.error = "executor_failed_to_start", st.exec_turn.error
+        return
+    if not st.exec_turn.ok:
+        st.warnings.append(f"executor ended with status '{st.exec_turn.status}'; judged on the partial result")
+
+    # 3b. Deterministic checks (rubric mode). Hidden files appear only now.
+    if cfg.task is not None:
+        _run_checks(st)
+
+    # 4. Judge
+    log(f"judge: {JUDGE_HARNESS} / {cfg.judge_model.label()} (timeout {cfg.judge_timeout_s:.0f}s)")
+    ctx = JudgeContext(
+        task_prompt=prompt,
+        expected_outcomes=st.expected_text,
+        workspace=str(st.ws.agent_cwd),
+        worktree_root=str(st.ws.path),
+        baseline_commit=st.ws.baseline,
+        result_commit=st.ws.result_commit,
+        executor_harness=cfg.harness,
+        executor_model=cfg.model.label(),
+        executor_status=st.exec_turn.status,
+        executor_error=st.exec_turn.error,
+        executor_final_message=st.exec_turn.final_text,
+        executor_commands=commands,
+        name_status=st.changes.name_status,
+        diffstat=st.changes.stat,
+        text_patch=st.changes.text_patch,
+        patch_path=str(st.changes.patch_path),
+        transcript_path=str(exec_dir / "transcript.jsonl"),
+        rubric=cfg.task.rubric if cfg.task else None,
+        check_results=[c.to_dict() for c in st.checks],
+        output_kind=cfg.output_kind,
+        asked_at=st.asked_at or "",
+        answered_at=st.answered_at or "",
+        pc_host=cfg.pc_host,
+        pc_command=f"{sys.executable} -m evalfw.pc",
+        tool_calls=[c.to_dict() for c in st.exec_turn.tool_calls],
+        metrics={k: st.exec_turn.meta[k] for k in JUDGE_SAFE_METRICS if k in st.exec_turn.meta},
+        api_calls_path=str(exec_dir / "api_calls.json") if (exec_dir / "api_calls.json").is_file() else "",
+    )
+    st.judge = run_judge(judge_harness, cfg.judge_model, ctx, st.run_dir / "judge", cfg.judge_timeout_s, cfg.setting_sources)
+    st.side_effects = wsmod.check_untouched(st.ws, st.run_dir / "evidence")
+    if st.side_effects.get("modified"):
+        st.warnings.append(
+            f"judge modified the workspace ({len(st.side_effects.get('files', []))} files); see judge side effects"
+        )
+    if not st.judge.ok or st.judge.verdict is None:
+        st.status, st.error = "judge_failed", st.judge.error
+        return
+
+    # 5. Score (computed by evalfw, never by the judge)
+    if cfg.task is not None:
+        st.score = score_rubric(cfg.task.rubric, _leaf_statuses(st), pass_threshold=cfg.threshold)
+        if st.score["final"] is None:
+            st.score = None
+            st.status, st.error = "no_score", "every rubric leaf was unverifiable"
+            return
+    else:
+        st.score = compute_score(st.judge.verdict, user_weight=cfg.user_weight, pass_threshold=cfg.threshold)
+        if st.score["final"] is None:
+            st.score = None
+            st.status, st.error = "no_score", "every criterion was unverifiable"
+            return
+    st.status = "completed"
+
+
+def _run_checks(st: _State) -> None:
+    task, ws = st.cfg.task, st.ws
+    write_json(st.run_dir / "inputs" / "rubric.json", task.rubric.to_dict())
+    verify_dir = None
+    if task.verify_dir is not None:
+        verify_dir = st.run_dir / "verify"
+        shutil.copytree(task.verify_dir, verify_dir)
+    nodes = task.rubric.check_leaves()
+    if not nodes:
+        return
+    log(f"checks: running {len(nodes)} deterministic check(s)")
+    env = checksmod.check_env(verify_dir=verify_dir, workspace=ws.agent_cwd, worktree=ws.path, baseline=ws.baseline,
+                              run_dir=st.run_dir)
+
+    def on_result(r: checksmod.CheckResult) -> None:
+        log(f"{r.id}: {r.status} ({r.detail})", tag="check")
+
+    st.checks = checksmod.run_checks(
+        nodes, cwd=ws.agent_cwd, env=env, name_status=st.changes.name_status, subdir=ws.source_subdir,
+        log_dir=st.run_dir / "checks", on_result=on_result,
+    )
+    write_json(st.run_dir / "checks" / "results.json", [c.to_dict() for c in st.checks])
+    # Checks may leave files behind; the judge must see the executor's result, not the checks' debris.
+    st.check_side_effects = wsmod.restore_result(ws)
+    if st.check_side_effects:
+        restored = "restored" if ws.result_commit else "NOT restored (no result commit)"
+        st.warnings.append(
+            f"verification checks changed {len(st.check_side_effects)} file(s) in the workspace ({restored}): "
+            + ", ".join(st.check_side_effects[:10])
+        )
+
+
+def _leaf_statuses(st: _State) -> dict[str, str]:
+    statuses = {c.id: c.status for c in st.checks}
+    for gid, grade in st.judge.verdict["grades"].items():
+        statuses.setdefault(gid, grade["status"])
+    return statuses
+
+
+def _write_report(st: _State) -> Path:
+    cfg, turn, ch = st.cfg, st.exec_turn, st.changes
+    tool_kinds = Counter(c.kind for c in turn.tool_calls) if turn else Counter()
+    judge_summary = st.judge.summary() if st.judge else {}
+    judge_summary["side_effects"] = st.side_effects
+    artifacts = {
+        "run directory": str(st.run_dir),
+        "report (json)": str(st.run_dir / "report.json"),
+        "task prompt": str(st.run_dir / "inputs" / "prompt.md"),
+        "executor transcript": str(st.run_dir / "executor" / "transcript.jsonl"),
+        "executor conversation": str(st.run_dir / "executor" / "conversation.json"),
+        "executor agent config": str(st.run_dir / "executor" / "agent-config.yaml"),
+        "PC API calls": str(st.run_dir / "executor" / "api_calls.json"),
+        "LLM requests/responses": str(st.run_dir / "executor" / "llm-boundary.jsonl"),
+        "changes patch": str(st.run_dir / "evidence" / "changes.patch"),
+        "judge prompt": str(st.run_dir / "judge" / "prompt.md"),
+        "judge transcript": str(st.run_dir / "judge" / "transcript.jsonl"),
+        "judge raw output": str(st.run_dir / "judge" / "raw_output.md"),
+    }
+    if st.expected_text is not None:
+        artifacts["expected outcomes"] = str(st.run_dir / "inputs" / "expected.md")
+    if cfg.task is not None:
+        artifacts["rubric (as graded)"] = str(st.run_dir / "inputs" / "rubric.json")
+        artifacts["check logs"] = str(st.run_dir / "checks")
+    if st.ws is not None and not st.ws.removed:
+        artifacts["workspace (kept)"] = str(st.ws.path)
+    artifacts = {k: v for k, v in artifacts.items() if Path(v).exists()}
+
+    report = {
+        "schema_version": 2,
+        "run_id": st.run_id,
+        "created_at": st.created_at,
+        "finished_at": utc_now_iso(),
+        "wall_time_s": round(time.monotonic() - st.started, 1),
+        "status": st.status,
+        "error": st.error,
+        "warnings": st.warnings,
+        "task": {
+            "title": st.title,
+            "prompt_path": str(cfg.prompt_path),
+            "expected_path": str(cfg.expected_path) if cfg.expected_path else None,
+            "expected_provided": st.expected_text is not None,
+            **({"dir": cfg.task.to_dict()} if cfg.task else {}),
+        },
+        "question": (st.run_dir / "inputs" / "prompt.md").read_text(encoding="utf-8") if cfg.output_kind == OUTPUT_ANSWER else None,
+        "rubric": cfg.task.rubric.to_dict() if cfg.task else None,
+        "checks": [c.to_dict() for c in st.checks],
+        "check_side_effects": st.check_side_effects,
+        "config": cfg.to_dict(),
+        "score": st.score,
+        "executor": {
+            "status": turn.status if turn else "not_run",
+            "error": turn.error if turn else None,
+            "duration_s": round(turn.duration_s, 1) if turn else 0,
+            "started_at": st.asked_at,
+            "finished_at": st.answered_at,
+            "usage": turn.usage if turn else {},
+            "tool_call_count": len(turn.tool_calls) if turn else 0,
+            "tool_calls_by_kind": dict(tool_kinds),
+            "commands": [c.to_dict() for c in turn.tool_calls if c.kind == "command"] if turn else [],
+            "tool_calls": [c.to_dict() for c in turn.tool_calls] if turn and cfg.output_kind == OUTPUT_ANSWER else [],
+            "final_message": turn.final_text if turn else "",
+            "meta": turn.meta if turn else {},
+        },
+        "changes": ch.to_dict() if ch else {},
+        "workspace": st.ws.to_dict() if st.ws else {},
+        "judge": judge_summary,
+        "verdict": st.judge.verdict if st.judge else None,
+        "artifacts": artifacts,
+    }
+    write_json(st.run_dir / "report.json", report)
+    md_path = st.run_dir / "report.md"
+    write_text(md_path, render_markdown(report))
+    return md_path
