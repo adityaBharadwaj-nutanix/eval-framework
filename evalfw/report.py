@@ -186,6 +186,10 @@ def render_markdown(r: dict[str, Any]) -> str:
     rubric_mode = bool(r.get("rubric"))
     answer_mode = cfg.get("output_kind") == "answer"
     L: list[str] = [f"# Eval report: {r['task']['title']}", ""]
+    if r.get("trial"):
+        t = r["trial"]
+        L += [f"Trial **{t['index']} of {t['of']}** of run `{t['parent_run_id']}`; see `../report.md` for all trials."
+              + (" Graded against the criteria frozen from an earlier trial." if t.get("criteria_frozen") else ""), ""]
 
     if score and rubric_mode:
         L += _score_header_rubric(score, verdict or {}, r["rubric"])
@@ -412,3 +416,162 @@ def _cmd(command: str, worktree: str | None) -> str:
 
 def _na(v: Any) -> str:
     return "n/a" if v is None else f"{v:.1f}"
+
+
+# ---------------------------------------------------------------------------
+# Multi-trial runs (``evalfw run --trials k``)
+
+_SHORT = {"met": "✅", "partially_met": "🟡", "not_met": "❌", "unverifiable": "❔", "blocked": "⛔", None: "·"}
+
+
+def _pct(v: float | None) -> str:
+    return "n/a" if v is None else f"{v:.0%}"
+
+
+def _trials_header(r: dict[str, Any]) -> list[str]:
+    agg, s = r["aggregate"], r["aggregate"]["score"]
+    n, k = agg["trials_scored"], agg["trials_requested"]
+    if not s["n"]:
+        return [f"## Score: **not available** (run status: `{r['status']}`, {agg['trials_run']} of {k} trials run, none scored)", ""]
+    spread = f" ± {s['se']:.1f} (SE)" if s.get("se") is not None else ""
+    L = [
+        f"## Score: **{s['mean']:.1f} / 100**{spread} over {n} trial{'s' if n != 1 else ''} "
+        f"({agg['verdict']}: {agg['passes']} of {n} passed, threshold {agg['pass_threshold']:g})",
+        "",
+        "| Statistic | Value |",
+        "|---|---:|",
+        f"| Trials scored / run / requested | {n} / {agg['trials_run']} / {k} |",
+        f"| Mean score | {s['mean']:.1f} |",
+        *([f"| Standard deviation / standard error | {s['sd']:.1f} / {s['se']:.1f} |",
+           f"| 95% confidence interval (t, df={n - 1}) | {s['ci95'][0]:.1f} – {s['ci95'][1]:.1f} |"] if s.get("se") is not None else []),
+        f"| Median (min – max) | {s['median']:.1f} ({s['min']:.1f} – {s['max']:.1f}) |",
+        f"| Pass rate | {_pct(agg['pass_rate'])} ({agg['passes']} / {n}) |",
+        f"| pass@{n} (at least one of {n} attempts passes) | {_pct(agg['pass_at'].get(str(n)))} |",
+        f"| pass^{n} (all {n} attempts pass) | {_pct(agg['pass_hat'].get(str(n)))} |",
+        "",
+        f"Verdict rule: {agg['verdict_rule']}. Each trial was run in a fresh clone and judged on its own; "
+        "evalfw computed every score.",
+        "",
+    ]
+    if n > 2:
+        js = range(1, n + 1)
+        L += ["| j | " + " | ".join(str(j) for j in js) + " |", "|---|" + "---:|" * n,
+              "| pass@j | " + " | ".join(_pct(agg["pass_at"][str(j)]) for j in js) + " |",
+              "| pass^j | " + " | ".join(_pct(agg["pass_hat"][str(j)]) for j in js) + " |", "",
+              f"pass@j and pass^j are unbiased estimates from {n} trials: the chance that at least one, or all, "
+              "of j fresh attempts would pass.", ""]
+    if agg.get("gates_failed"):
+        L += ["> **Gates failed:** " + ", ".join(f"{g} (in {c} trial{'s' if c != 1 else ''})"
+                                                 for g, c in agg["gates_failed"].items()), ""]
+    return L
+
+
+def _trials_table(r: dict[str, Any]) -> list[str]:
+    L = ["## Trials", "", "| Trial | Status | Score | Verdict | Executor | Duration | Changes | Leak signals | Report |",
+         "|---:|---|---:|---|---|---:|---|---:|---|"]
+    for t in r["trials"]:
+        score = "n/a" if t["final"] is None else f"{t['final']:.1f}"
+        verdict = (t["verdict"] or "n/a") + (f" (gate: {', '.join(t['gates_failed'])})" if t["gates_failed"] else "")
+        changes = f"{t['files_changed']} files, +{t['insertions']}/-{t['deletions']}"
+        dur = f"{t['executor_duration_s']:.0f}s" if t["executor_duration_s"] is not None else "n/a"
+        rel = "/".join(t["report"].split("/")[-2:])  # trial-N/report.md, next to this report
+        L.append(f"| {t['trial']} | {t['status']} | {score} | {verdict} | {t['executor_status']} | {dur} | {changes} | "
+                 f"{t['leak_signals']} | [{rel}]({rel}) |")
+    agg = r["aggregate"]
+    L += ["", f"Executor tokens, all trials: {_fmt_tokens(agg['executor_usage_total'])}. "
+          f"Judge tokens, all trials: {_fmt_tokens(agg['judge_usage_total'])}.", ""]
+    return L
+
+
+def _criteria_matrix(r: dict[str, Any]) -> list[str]:
+    rows = r.get("criteria") or []
+    if not rows:
+        return []
+    n = len(r["trials"])
+    frozen = r.get("criteria_frozen_from_trial")
+    intro = ("Every trial was graded against the same frozen rubric." if r.get("rubric") else
+             f"The judge derived these criteria in trial {frozen}; every later trial was graded against them unchanged.")
+    L = ["## Criteria across trials", "", intro, "",
+         "| ID | Criterion | " + " | ".join(f"T{t['trial']}" for t in r["trials"]) + " | Met rate | Mean score | Stable |",
+         "|---|---|" + "---|" * n + "---:|---:|---|"]
+    for c in rows:
+        cells = " | ".join(_SHORT.get(s, s) for s in c["statuses"])
+        mean = "n/a" if c["mean_score"] is None else f"{c['mean_score']:.0f}"
+        gate = " 🚧" if c.get("gate") else ""
+        L.append(f"| {c['id']}{gate} | {_cell(c['criterion'], 120)} | {cells} | {_pct(c['met_rate'])} | {mean} | "
+                 f"{'yes' if c['stable'] else '**no**'} |")
+    unstable = [c["id"] for c in rows if not c["stable"]]
+    L += ["", "Legend: ✅ met · 🟡 partially met · ❌ not met · ❔ unverifiable · ⛔ blocked by a prerequisite · "
+          "· not graded (the trial has no verdict)."]
+    if unstable:
+        L += ["", f"Criteria with different outcomes across trials: {', '.join(unstable)}."]
+    return L + [""]
+
+
+def _synthesis(r: dict[str, Any]) -> list[str]:
+    s = r.get("synthesis")
+    if not s:
+        return []
+    L = ["## Cross-trial review", "",
+         "A judge read all the trials side by side. It does not change any score.", "",
+         s["summary"], "",
+         f"Consistency across trials: **{s['consistency']}** · confidence: **{s['confidence']}**"
+         + (f" · best trial: {s['best_trial']}" if s.get("best_trial") else "")
+         + (f" · worst trial: {s['worst_trial']}" if s.get("worst_trial") else ""), ""]
+    L += _bullets("Recurring strengths", s["recurring_strengths"])
+    if s["recurring_failures"]:
+        L += ["### Recurring failures", ""]
+        for f in s["recurring_failures"]:
+            where = ", ".join(filter(None, [
+                ("trials " + ", ".join(map(str, f["trials"]))) if f["trials"] else "",
+                ("criteria " + ", ".join(f["criteria"])) if f["criteria"] else ""]))
+            L.append(f"- {f['issue']}" + (f" ({where})" if where else ""))
+        L.append("")
+    if s["divergences"]:
+        L += ["### Where trials diverge", ""]
+        for d in s["divergences"]:
+            flag = " ⚠️ *inconsistent grading*" if d.get("grading_inconsistency") else ""
+            L.append(f"- **{d['criterion']}**{flag}: {d['explanation']}")
+        L.append("")
+    if s["trial_notes"]:
+        L += ["### Trial notes", "", *[f"- Trial {t['trial']}: {t['note']}" for t in s["trial_notes"]], ""]
+    L += _bullets("Reliability risks", s["reliability_risks"])
+    return L
+
+
+def render_trials_markdown(r: dict[str, Any]) -> str:
+    cfg = r["config"]
+    answer_mode = cfg.get("output_kind") == "answer"
+    L: list[str] = [f"# Eval report: {r['task']['title']} ({r['aggregate']['trials_requested']} trials)", ""]
+    L += _trials_header(r)
+    if r.get("warnings"):
+        L += ["> **Warnings**", *[f"> - {w}" for w in r["warnings"]], ""]
+    L += _synthesis(r)
+    if answer_mode and r.get("question"):
+        L += ["## Question", "", *[f"> {ln}" for ln in r["question"].strip().splitlines()], ""]
+    L += _trials_table(r)
+    L += _criteria_matrix(r)
+    task, ws = r.get("task") or {}, r.get("workspace") or {}
+    L += [
+        "## Run",
+        "",
+        "| | |",
+        "|---|---|",
+        f"| Run ID | `{r['run_id']}` |",
+        f"| Status | {r['status']} |",
+        f"| Executor | {cfg['harness']} / `{cfg['model']}` |",
+        f"| Judge | {cfg['judge_harness']} / `{cfg['judge_model']}` |",
+        f"| Executor isolation | {_isolation(r.get('isolation') or {})} |",
+        (f"| Task | `{task['dir']['dir']}` (rubric `{task['dir']['rubric_hash']}`) |" if task.get("dir") else
+         f"| Expected outcomes | {'provided by user' if task.get('expected_provided') else 'not provided; derived by judge'} |"),
+        *([f"| Prism Central | `{cfg['pc_host']}` |"] if cfg.get("pc_host") else []),
+        f"| {'Agent under test' if answer_mode else 'Workspace'} | `{ws.get('source_root', '')}` @ "
+        f"`{ws.get('source_head', '')[:12]}`" + _history(ws) + " (every trial in a fresh clone) |",
+        f"| Wall time | {r['wall_time_s']:.0f}s |",
+        "",
+    ]
+    sj = r.get("synthesis_judge")
+    if sj:
+        L += [f"Cross-trial review: {sj.get('duration_s', 0):.0f}s, {_fmt_tokens(sj.get('usage', {}))}.", ""]
+    L += ["## Artifacts", "", *[f"- {k}: `{v}`" for k, v in r["artifacts"].items()], ""]
+    return "\n".join(L)

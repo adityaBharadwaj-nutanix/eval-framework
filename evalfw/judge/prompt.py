@@ -210,6 +210,9 @@ class JudgeContext:
     tool_calls: list[dict] = field(default_factory=list)  # ToolCall dicts, in order
     metrics: dict[str, Any] = field(default_factory=dict)  # judge-safe executor metrics (no model/harness)
     api_calls_path: str = ""
+    # multi-trial runs (free mode): the number of trials, and the criteria frozen from the first judged trial
+    trials: int = 1
+    fixed_criteria: dict[str, list[dict[str, Any]]] | None = None
 
     @property
     def answer_mode(self) -> bool:
@@ -379,6 +382,15 @@ def build_judge_prompt(ctx: JudgeContext) -> str:
 
     if ctx.answer_mode:
         criteria_instructions = _answer_criteria_instructions(has_user)
+    if ctx.fixed_criteria is not None:
+        criteria_instructions = _fixed_criteria_instructions(ctx)
+    elif ctx.trials > 1:
+        criteria_instructions += f"""
+
+   This attempt is one of {ctx.trials} independent attempts at the same task, and the criteria you write
+   will be reused, unchanged, to grade all of them. Phrase each criterion in terms of what the task
+   requires, not in terms of how this attempt went about it: do not name this attempt's functions, files
+   or approach unless the task itself demands them."""
     return f"""\
 {_rules(ctx)}
 {_FREE_SCALE}
@@ -399,6 +411,30 @@ def build_judge_prompt(ctx: JudgeContext) -> str:
 {OUTPUT_SCHEMA}
 ```
 """
+
+
+def _fixed_criteria_instructions(ctx: JudgeContext) -> str:
+    fixed = ctx.fixed_criteria or {}
+    lines: list[str] = []
+    for c in fixed.get("user_criteria", []) + fixed.get("judge_criteria", []):
+        lines.append(f"   - **{c['id']}** (weight {c['weight']:g}): {c['criterion']}")
+        if c.get("rationale"):
+            lines.append(f"     *Why:* {c['rationale']}")
+    live = ""
+    if ctx.answer_mode:
+        live = """
+   The criteria were written while grading an earlier attempt. If the PC's data has changed since then, so
+   that a value stated in a criterion no longer holds, grade against the data as it was when *this* answer
+   was given, and say so in the reasoning."""
+    return f"""\
+1. **Criteria (fixed).** This attempt is one of {ctx.trials} independent attempts at the same task. Every
+   attempt is graded against the same criteria, below. Grade exactly these: do not add, drop, merge, split,
+   reword or reweight any. Return each under its original group (`user_criteria` for U ids,
+   `judge_criteria` for J ids) with its original id; the criterion text and weight are taken from this
+   list, whatever you write.{live}
+
+{chr(10).join(lines)}
+2. Judge each criterion on its own merits for *this* attempt. Other attempts are not shown to you."""
 
 
 def _answer_criteria_instructions(has_user: bool) -> str:

@@ -30,10 +30,13 @@ from evalfw.harness.base import (
     TurnResult,
 )
 from evalfw.judge import JudgeContext, JudgeOutcome, run_judge
-from evalfw.report import render_markdown
+from evalfw.judge.schema import frozen_criteria
+from evalfw.judge.synthesis import run_synthesis
+from evalfw.report import render_markdown, render_trials_markdown
 from evalfw.rubric import score_rubric
 from evalfw.scoring import DEFAULT_PASS_THRESHOLD, compute_score
 from evalfw.task import Task, visibility_warning
+from evalfw.trials import aggregate, criteria_matrix, trial_row
 from evalfw.util import log, short_summary, slugify, task_title, utc_now_iso, write_json, write_text
 
 JUDGE_HARNESS = "cursor"
@@ -84,6 +87,7 @@ class EvalConfig:
     isolation: str = sbmod.DEFAULT_ISOLATION  # bwrap | none (see evalfw.sandbox)
     sandbox_rw: list[Path] = field(default_factory=list)  # extra paths bound read-write
     sandbox_ro: list[Path] = field(default_factory=list)  # extra paths bound read-only
+    trials: int = 1  # independent attempts at the task; >1 aggregates them (see evalfw.trials)
 
     @property
     def threshold(self) -> float:
@@ -116,6 +120,7 @@ class EvalConfig:
             "executor_preamble": self.preamble,
             "output_kind": self.output_kind,
             "isolation": self.isolation,
+            "trials": self.trials,
             **({"pc_host": self.pc_host} if self.pc_host else {}),
         }
 
@@ -127,6 +132,9 @@ class _State:
     run_dir: Path
     title: str
     expected_text: str | None
+    runs_root: Path  # --out: every run's outputs, hidden from the executor
+    trial: int | None = None  # 1-based index in a multi-trial run
+    fixed_criteria: dict[str, list[dict[str, Any]]] | None = None  # free mode: criteria frozen by an earlier trial
     status: str = "running"
     error: str | None = None
     warnings: list[str] = field(default_factory=list)
@@ -146,8 +154,23 @@ class _State:
     checks: list[checksmod.CheckResult] = field(default_factory=list)
     check_side_effects: list[str] = field(default_factory=list)
     score: dict[str, Any] | None = None
+    report: dict[str, Any] | None = None
+    report_path: Path | None = None
     started: float = field(default_factory=time.monotonic)
     created_at: str = field(default_factory=utc_now_iso)
+
+
+@dataclass
+class _Setup:
+    """What every trial of a run shares: validated inputs and harnesses."""
+
+    prompt: str
+    expected: str | None
+    warnings: list[str]
+    harness: Harness
+    judge_harness: Harness
+    bwrap: str | None
+    title: str
 
 
 # ---------------------------------------------------------------------------
@@ -190,65 +213,98 @@ def _check_model(harness: Harness, model: ModelSpec, role: str) -> None:
     )
 
 
-def run_eval(cfg: EvalConfig) -> tuple[int, Path | None]:
-    try:
-        prompt, expected, warnings = _read_inputs(cfg)
-        repo_root = wsmod.resolve_repo(cfg.workspace)[0]  # fail fast before any API call or run dir
-        if cfg.task is not None:
-            hint = visibility_warning(cfg.task, repo_root)
-            if hint:
-                warnings.append(hint)
-                log(hint, tag="warning", force=True)
-        harness = get_harness(cfg.harness)
-        judge_harness = get_harness(JUDGE_HARNESS)
-        harness.bind_workspace(cfg.workspace)
-        cfg.output_kind = harness.output_kind
-        if harness.output_kind == OUTPUT_ANSWER:
-            cfg.preamble = False  # the question goes in exactly as a user would type it
-        if cfg.task is not None:
-            want = "answer" if harness.output_kind == OUTPUT_ANSWER else "code"
-            if cfg.task.rubric.kind != want:
-                raise ConfigError(
-                    f"rubric kind is {cfg.task.rubric.kind!r} but harness {harness.name!r} produces "
-                    + ("an answer, not a code change: set \"kind\": \"answer\" in rubric.json"
-                       if want == "answer" else "a code change: this task is for a conversational agent (e.g. niva-agent)")
-                )
-        harness.preflight()
-        judge_harness.preflight()
-        if cfg.validate_models:
-            _check_model(harness, cfg.model, "executor")
-            _check_model(judge_harness, cfg.judge_model, "judge")
-        bwrap = None
-        if cfg.isolation == "bwrap":
-            if harness.sandbox_support == SANDBOX_BWRAP:
-                bwrap = sbmod.check_available()
-            elif harness.sandbox_support != SANDBOX_NOT_NEEDED:
-                raise ConfigError(f"harness {harness.name!r} cannot run in a sandbox; pass --isolation none")
-        elif cfg.isolation == "none" and harness.sandbox_support == SANDBOX_BWRAP:
-            msg = "--isolation none: the executor can read run outputs and task directories (rubric, hidden tests)"
-            warnings.append(msg)
-            log(msg, tag="warning", force=True)
-    except (ConfigError, HarnessError, wsmod.WorkspaceError, sbmod.SandboxError, ValueError) as e:
-        log(str(e), tag="error", force=True)
-        return EXIT_CONFIG, None
+def _setup(cfg: EvalConfig) -> _Setup:
+    """Validate inputs, harnesses, models and isolation before any run directory exists."""
+    if cfg.trials < 1:
+        raise ConfigError("--trials must be at least 1")
+    prompt, expected, warnings = _read_inputs(cfg)
+    repo_root = wsmod.resolve_repo(cfg.workspace)[0]  # fail fast before any API call or run dir
+    if cfg.task is not None:
+        hint = visibility_warning(cfg.task, repo_root)
+        if hint:
+            warnings.append(hint)
+            log(hint, tag="warning", force=True)
+    harness = get_harness(cfg.harness)
+    judge_harness = get_harness(JUDGE_HARNESS)
+    harness.bind_workspace(cfg.workspace)
+    cfg.output_kind = harness.output_kind
+    if harness.output_kind == OUTPUT_ANSWER:
+        cfg.preamble = False  # the question goes in exactly as a user would type it
+    if cfg.task is not None:
+        want = "answer" if harness.output_kind == OUTPUT_ANSWER else "code"
+        if cfg.task.rubric.kind != want:
+            raise ConfigError(
+                f"rubric kind is {cfg.task.rubric.kind!r} but harness {harness.name!r} produces "
+                + ("an answer, not a code change: set \"kind\": \"answer\" in rubric.json"
+                   if want == "answer" else "a code change: this task is for a conversational agent (e.g. niva-agent)")
+            )
+    harness.preflight()
+    judge_harness.preflight()
+    if cfg.validate_models:
+        _check_model(harness, cfg.model, "executor")
+        _check_model(judge_harness, cfg.judge_model, "judge")
+    bwrap = None
+    if cfg.isolation == "bwrap":
+        if harness.sandbox_support == SANDBOX_BWRAP:
+            bwrap = sbmod.check_available()
+        elif harness.sandbox_support != SANDBOX_NOT_NEEDED:
+            raise ConfigError(f"harness {harness.name!r} cannot run in a sandbox; pass --isolation none")
+    elif cfg.isolation == "none" and harness.sandbox_support == SANDBOX_BWRAP:
+        msg = "--isolation none: the executor can read run outputs and task directories (rubric, hidden tests)"
+        warnings.append(msg)
+        log(msg, tag="warning", force=True)
 
     fallback = cfg.prompt_path.stem
     if cfg.task is not None:
         fallback = cfg.task.rubric.title if cfg.task.rubric.title != "untitled task" else cfg.task.name
-    title = task_title(prompt, fallback)
-    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + slugify(title)
-    run_dir = cfg.out_root.expanduser().resolve() / run_id
+    return _Setup(prompt=prompt, expected=expected, warnings=warnings, harness=harness, judge_harness=judge_harness,
+                  bwrap=bwrap, title=task_title(prompt, fallback))
+
+
+def run_eval(cfg: EvalConfig) -> tuple[int, Path | None]:
+    try:
+        setup = _setup(cfg)
+    except (ConfigError, HarnessError, wsmod.WorkspaceError, sbmod.SandboxError, ValueError) as e:
+        log(str(e), tag="error", force=True)
+        return EXIT_CONFIG, None
+
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + slugify(setup.title)
+    runs_root = cfg.out_root.expanduser().resolve()
+    run_dir = runs_root / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
-    st = _State(cfg=cfg, run_id=run_id, run_dir=run_dir, title=title, expected_text=expected, warnings=warnings,
-                bwrap=bwrap)
-    if cfg.isolation == "bwrap" and bwrap is None:
-        st.isolation = {"mode": "not_needed", "reason": f"{harness.name} has no shell or file tools"}
-    write_text(run_dir / "inputs" / "prompt.md", prompt)
-    write_json(run_dir / "run.json", {"run_id": run_id, "created_at": st.created_at, "config": cfg.to_dict()})
-    log(f"run {run_id} -> {run_dir}")
+    if cfg.trials > 1:
+        return _run_trials(cfg, setup, run_id, run_dir, runs_root)
+
+    st = _run_trial(cfg, setup, run_id=run_id, run_dir=run_dir, runs_root=runs_root)
+    if st.status == "interrupted":
+        return EXIT_INTERRUPTED, st.report_path
+    return (EXIT_OK if st.score else EXIT_NO_SCORE), st.report_path
+
+
+def _run_trial(
+    cfg: EvalConfig,
+    setup: _Setup,
+    *,
+    run_id: str,
+    run_dir: Path,
+    runs_root: Path,
+    trial: int | None = None,
+    fixed_criteria: dict[str, list[dict[str, Any]]] | None = None,
+) -> _State:
+    """One complete attempt: fresh clone, executor, checks, judge, score, report.json/report.md in run_dir."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    st = _State(cfg=cfg, run_id=run_id, run_dir=run_dir, title=setup.title, expected_text=setup.expected,
+                runs_root=runs_root, trial=trial, fixed_criteria=fixed_criteria, warnings=list(setup.warnings),
+                bwrap=setup.bwrap)
+    if cfg.isolation == "bwrap" and setup.bwrap is None:
+        st.isolation = {"mode": "not_needed", "reason": f"{setup.harness.name} has no shell or file tools"}
+    write_text(run_dir / "inputs" / "prompt.md", setup.prompt)
+    write_json(run_dir / "run.json", {"run_id": run_id, "created_at": st.created_at, "config": cfg.to_dict(),
+                                      **({"trial": _trial_info(st)} if trial else {})})
+    log(f"{'trial ' + str(trial) + '/' + str(cfg.trials) if trial else 'run ' + run_id} -> {run_dir}")
 
     try:
-        _pipeline(st, harness, judge_harness, prompt)
+        _pipeline(st, setup.harness, setup.judge_harness, setup.prompt)
     except KeyboardInterrupt:
         st.status, st.error = "interrupted", "interrupted by user"
         log("interrupted; writing partial report", tag="error", force=True)
@@ -264,11 +320,132 @@ def run_eval(cfg: EvalConfig) -> tuple[int, Path | None]:
                 wsmod.cleanup(st.ws)
             if st.wt_dest is not None:
                 wsmod.remove_worktree_parent(st.wt_dest, st.wt_root)
-        report_path = _write_report(st)
+        st.report_path = _write_report(st)
+    return st
 
-    if st.status == "interrupted":
-        return EXIT_INTERRUPTED, report_path
-    return (EXIT_OK if st.score else EXIT_NO_SCORE), report_path
+
+def _trial_info(st: _State) -> dict[str, Any]:
+    return {"index": st.trial, "of": st.cfg.trials, "parent_run_id": st.run_id.rsplit("/", 1)[0],
+            "criteria_frozen": st.fixed_criteria is not None}
+
+
+def _run_trials(cfg: EvalConfig, setup: _Setup, run_id: str, run_dir: Path, runs_root: Path) -> tuple[int, Path]:
+    """k independent trials in <run_dir>/trial-N/, then an aggregate report and a cross-trial synthesis."""
+    started, created_at = time.monotonic(), utc_now_iso()
+    write_text(run_dir / "inputs" / "prompt.md", setup.prompt)
+    write_json(run_dir / "run.json", {"run_id": run_id, "created_at": created_at, "config": cfg.to_dict()})
+    log(f"run {run_id}: {cfg.trials} trials -> {run_dir}")
+
+    width = len(str(cfg.trials))
+    states: list[_State] = []
+    fixed: dict[str, list[dict[str, Any]]] | None = None
+    frozen_from: int | None = None
+    interrupted = False
+    try:
+        for i in range(1, cfg.trials + 1):
+            name = f"trial-{i:0{width}d}"
+            st = _run_trial(cfg, setup, run_id=f"{run_id}/{name}", run_dir=run_dir / name, runs_root=runs_root,
+                            trial=i, fixed_criteria=fixed)
+            states.append(st)
+            if st.status == "interrupted":
+                interrupted = True
+                break
+            score = st.score or {}
+            log(f"trial {i}/{cfg.trials}: {st.status}"
+                + (f", score {score['final']:.1f} ({score['verdict']})" if score else ""), force=True)
+            if cfg.task is None and fixed is None and st.judge is not None and st.judge.verdict is not None:
+                # Free mode: grade every later trial against this trial's criteria, so the trials are comparable.
+                fixed, frozen_from = frozen_criteria(st.judge.verdict), i
+                write_json(run_dir / "criteria.json", {"frozen_from_trial": i, **fixed})
+                n = len(fixed["user_criteria"]) + len(fixed["judge_criteria"])
+                log(f"criteria frozen from trial {i} ({n} criteria); later trials are graded against them")
+    except KeyboardInterrupt:
+        interrupted = True
+        log("interrupted; writing the aggregate report", tag="error", force=True)
+
+    reports = [st.report for st in states if st.report is not None]
+    rows = [trial_row(st.trial, st.report, str(st.report_path)) for st in states if st.report is not None]
+    agg = aggregate(rows, trials_requested=cfg.trials, pass_threshold=cfg.threshold)
+    rubric = cfg.task.rubric.to_dict() if cfg.task else None
+    matrix = criteria_matrix(reports, rubric=rubric, fixed_criteria=fixed)
+
+    warnings = list(setup.warnings)
+    for row in rows:
+        warnings += [f"trial {row['trial']}: {w}" for w in row["warnings"] if w not in setup.warnings]
+    heads = {r["source_head"] for r in rows if r["source_head"]}
+    if len(heads) > 1:
+        warnings.append(f"the source repository's HEAD changed during the run ({', '.join(h[:12] for h in heads)}): "
+                        "the trials did not all start from the same code")
+    if frozen_from and frozen_from > 1:
+        warnings.append(f"trials before trial {frozen_from} have no verdict; criteria were frozen from trial {frozen_from}")
+
+    synthesis, synthesis_judge = None, None
+    judged = sum(1 for r in reports if r.get("verdict"))
+    if interrupted:
+        pass
+    elif judged >= 2:
+        log(f"synthesis: {JUDGE_HARNESS} / {cfg.judge_model.label()} reviews {len(reports)} trials")
+        try:
+            outcome = run_synthesis(
+                setup.judge_harness, cfg.judge_model, run_dir=run_dir, task_prompt=setup.prompt, reports=reports,
+                criteria=matrix, aggregate=agg, answer_mode=cfg.output_kind == OUTPUT_ANSWER,
+                timeout_s=cfg.judge_timeout_s, setting_sources=cfg.setting_sources,
+            )
+            synthesis, synthesis_judge = outcome.verdict, outcome.summary()
+            if not outcome.ok:
+                warnings.append(f"cross-trial synthesis failed: {outcome.error}")
+        except KeyboardInterrupt:
+            interrupted = True
+            log("interrupted during the synthesis; writing the aggregate report", tag="error", force=True)
+    else:
+        warnings.append(f"no cross-trial synthesis: only {judged} trial(s) were judged")
+
+    if interrupted:
+        status = "interrupted"
+    elif rows and all(r["status"] == "completed" for r in rows):
+        status = "completed"
+    else:
+        status = "partial" if agg["trials_scored"] else "no_score"
+
+    first = reports[0] if reports else {}
+    artifacts = {
+        "run directory": str(run_dir),
+        "task prompt": str(run_dir / "inputs" / "prompt.md"),
+        "frozen criteria": str(run_dir / "criteria.json"),
+        "synthesis prompt": str(run_dir / "synthesis" / "prompt.md"),
+        "synthesis raw output": str(run_dir / "synthesis" / "raw_output.md"),
+        **{f"trial {r['trial']} report": r["report"] for r in rows},
+    }
+    report = {
+        "schema_version": 2,
+        "kind": "trials",
+        "run_id": run_id,
+        "created_at": created_at,
+        "finished_at": utc_now_iso(),
+        "wall_time_s": round(time.monotonic() - started, 1),
+        "status": status,
+        "warnings": warnings,
+        "task": first.get("task") or {"title": setup.title, "prompt_path": str(cfg.prompt_path)},
+        "question": setup.prompt if cfg.output_kind == OUTPUT_ANSWER else None,
+        "rubric": rubric,
+        "config": cfg.to_dict(),
+        "aggregate": agg,
+        "trials": rows,
+        "criteria": matrix,
+        "criteria_frozen_from_trial": frozen_from,
+        "synthesis": synthesis,
+        "synthesis_judge": synthesis_judge,
+        "isolation": first.get("isolation") or {},
+        "workspace": first.get("workspace") or {},
+        "artifacts": {"report (json)": str(run_dir / "report.json"),
+                      **{k: v for k, v in artifacts.items() if Path(v).exists()}},
+    }
+    write_json(run_dir / "report.json", report)
+    md_path = run_dir / "report.md"
+    write_text(md_path, render_trials_markdown(report))
+    if interrupted:
+        return EXIT_INTERRUPTED, md_path
+    return (EXIT_OK if agg["trials_scored"] else EXIT_NO_SCORE), md_path
 
 
 def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str) -> None:
@@ -379,6 +556,8 @@ def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str)
         tool_calls=[c.to_dict() for c in st.exec_turn.tool_calls],
         metrics={k: st.exec_turn.meta[k] for k in JUDGE_SAFE_METRICS if k in st.exec_turn.meta},
         api_calls_path=str(exec_dir / "api_calls.json") if (exec_dir / "api_calls.json").is_file() else "",
+        trials=cfg.trials,
+        fixed_criteria=st.fixed_criteria if cfg.task is None else None,
     )
     st.judge = run_judge(judge_harness, cfg.judge_model, ctx, st.run_dir / "judge", cfg.judge_timeout_s, cfg.setting_sources)
     st.side_effects = wsmod.check_untouched(st.ws, st.run_dir / "evidence")
@@ -415,7 +594,7 @@ def _scan_for_leaks(st: _State, harness: Harness, sent_prompt: str) -> None:
         st.leak_scan = {"status": "skipped", "reason": f"{harness.name} has no shell or file tools"}
         return
     cfg, ws, exec_dir = st.cfg, st.ws, st.run_dir / "executor"
-    hidden = [("run outputs", st.run_dir.parent), ("source repository", ws.source_root)]
+    hidden = [("run outputs", st.runs_root), ("source repository", ws.source_root)]
     if cfg.task is not None:
         hidden.append(("task directory", cfg.task.dir))
     if cfg.expected_path is not None:
@@ -459,7 +638,7 @@ def _make_sandbox(st: _State) -> sbmod.Sandbox:
     """The executor's view: its clone, tools and caches; never run outputs, the task or the source repo."""
     cfg, ws = st.cfg, st.ws
     home = Path.home()
-    hide = [st.run_dir.parent, st.wt_root, ws.source_root]
+    hide = [st.runs_root, st.wt_root, ws.source_root]
     if cfg.task is not None:
         hide.append(cfg.task.dir)
     if cfg.expected_path is not None:
@@ -543,6 +722,7 @@ def _write_report(st: _State) -> Path:
     report = {
         "schema_version": 2,
         "run_id": st.run_id,
+        **({"trial": _trial_info(st)} if st.trial else {}),
         "created_at": st.created_at,
         "finished_at": utc_now_iso(),
         "wall_time_s": round(time.monotonic() - st.started, 1),
@@ -584,6 +764,7 @@ def _write_report(st: _State) -> Path:
         "verdict": st.judge.verdict if st.judge else None,
         "artifacts": artifacts,
     }
+    st.report = report
     write_json(st.run_dir / "report.json", report)
     md_path = st.run_dir / "report.md"
     write_text(md_path, render_markdown(report))

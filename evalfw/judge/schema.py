@@ -91,7 +91,72 @@ def _criteria(raw: Any, prefix: str, group: str) -> list[dict[str, Any]]:
     return out
 
 
-def validate_verdict(obj: dict[str, Any], *, expect_user_criteria: bool) -> dict[str, Any]:
+def frozen_criteria(verdict: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    """The criteria of a free-mode verdict, without grades: reused to grade later trials of the same run."""
+
+    def strip(c: dict[str, Any]) -> dict[str, Any]:
+        keep = {k: c[k] for k in ("id", "source", "criterion", "weight") if k in c}
+        if c.get("rationale"):
+            keep["rationale"] = c["rationale"]
+        return keep
+
+    return {"user_criteria": [strip(c) for c in verdict["user_criteria"]],
+            "judge_criteria": [strip(c) for c in verdict["judge_criteria"]]}
+
+
+def _fixed_grades(obj: dict[str, Any], fixed: dict[str, list[dict[str, Any]]]) -> tuple[list, list, list[str]]:
+    """Grades for a frozen criteria set. Ids, text and weights come from ``fixed``, never from the judge."""
+    graded: dict[str, dict[str, Any]] = {}
+    for group in ("user_criteria", "judge_criteria"):
+        raw = obj.get(group) or []
+        if not isinstance(raw, list):
+            raise JudgeOutputError(f"{group} must be a list")
+        for i, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise JudgeOutputError(f"{group}[{i}] must be an object")
+            cid = str(item.get("id") or "").strip()
+            if cid in graded:
+                raise JudgeOutputError(f"criterion {cid} was graded more than once")
+            graded[cid] = item
+    known = {c["id"] for g in fixed.values() for c in g}
+    missing = [cid for cid in (c["id"] for g in fixed.values() for c in g) if cid not in graded]
+    if missing:
+        raise JudgeOutputError(f"missing grades for criteria: {', '.join(missing)} (grade every listed criterion, keep its id)")
+    out: dict[str, list[dict[str, Any]]] = {"user_criteria": [], "judge_criteria": []}
+    for group, crits in fixed.items():
+        for c in crits:
+            item = graded[c["id"]]
+            if "score" not in item:
+                raise JudgeOutputError(f"grade for {c['id']} is missing 'score'")
+            out[group].append({
+                **c,
+                "source": "user" if group == "user_criteria" else "judge",
+                "status": _norm_status(item.get("status")),
+                "score": _num(item.get("score"), 0, 100, 0),
+                "evidence": _str_list(item.get("evidence")),
+                "reasoning": str(item.get("reasoning") or ""),
+            })
+    ignored = [cid or "(no id)" for cid in graded if cid not in known]
+    return out["user_criteria"], out["judge_criteria"], ignored
+
+
+def validate_verdict(
+    obj: dict[str, Any],
+    *,
+    expect_user_criteria: bool,
+    fixed: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    if fixed is not None:
+        user, judge, ignored = _fixed_grades(obj, fixed)
+        holistic = obj.get("holistic_score")
+        return {
+            "user_criteria": user,
+            "judge_criteria": judge,
+            "criteria_frozen": True,
+            "ignored_criteria": ignored,
+            **_common(obj),
+            "holistic_score": None if holistic is None else _num(holistic, 0, 100, 0),
+        }
     user = _criteria(obj.get("user_criteria"), "U", "user_criteria")
     judge = _criteria(obj.get("judge_criteria"), "J", "judge_criteria")
     if expect_user_criteria and not user:
@@ -200,5 +265,10 @@ def parse_rubric_verdict(text: str, *, required_ids: list[str]) -> dict[str, Any
     return validate_rubric_verdict(extract_json(text), required_ids=required_ids)
 
 
-def parse_verdict(text: str, *, expect_user_criteria: bool) -> dict[str, Any]:
-    return validate_verdict(extract_json(text), expect_user_criteria=expect_user_criteria)
+def parse_verdict(
+    text: str,
+    *,
+    expect_user_criteria: bool,
+    fixed: dict[str, list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    return validate_verdict(extract_json(text), expect_user_criteria=expect_user_criteria, fixed=fixed)

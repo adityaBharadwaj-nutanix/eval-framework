@@ -2,6 +2,7 @@
 
     evalfw run --task <task-dir> --model <id> [options]              # frozen rubric (comparable scores)
     evalfw run --prompt task.md [--expected expected.md] --model <id> # free mode (judge derives criteria)
+    evalfw run --task <task-dir> --model <id> --trials 5              # 5 independent trials, aggregated
     evalfw task validate <task-dir>
     evalfw task draft --prompt task.md [--expected notes.md] [--reference fix.patch] --out <task-dir>
     evalfw models [--harness cursor|opencode|niva-agent|replay] [--workspace DIR]
@@ -51,6 +52,16 @@ def _history_depth(value: str) -> int | None:
     return n
 
 
+def _positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError("expected a whole number, at least 1")
+    return n
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="evalfw", description="Evaluate an agent harness/model on a task with an LLM judge.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -73,6 +84,11 @@ def _build_parser() -> argparse.ArgumentParser:
                         "other branches and stashes are never copied")
     r.add_argument("--user-weight", type=float, default=None, help=f"free mode only: share of the score from user expected outcomes, 0-1 (default: {DEFAULT_USER_WEIGHT})")
     r.add_argument("--pass-threshold", type=float, default=None, help=f"score needed for PASS (default: the rubric's pass_threshold, else {DEFAULT_PASS_THRESHOLD:g})")
+    r.add_argument("--trials", "-k", type=_positive_int, default=1, metavar="K",
+                   help="independent attempts at the task, each in a fresh clone and judged on its own (default: 1). "
+                        "With K > 1 the report gives mean ± SE, pass rate, pass@k / pass^k and per-criterion "
+                        "stability, plus a judge's review of all trials; in free mode every trial is graded "
+                        "against the criteria the judge derived in the first")
     r.add_argument("--timeout", type=float, default=30, help="executor timeout in minutes (default: 30)")
     r.add_argument("--judge-timeout", type=float, default=20, help="judge timeout in minutes (default: 20)")
     r.add_argument("--out", type=Path, default=Path(DEFAULT_OUT), help=f"directory for run outputs (default: {DEFAULT_OUT})")
@@ -199,11 +215,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         isolation=args.isolation,
         sandbox_rw=[p.expanduser().resolve() for p in args.sandbox_rw],
         sandbox_ro=[p.expanduser().resolve() for p in args.sandbox_ro],
+        trials=args.trials,
     )
     code, report_path = run_eval(cfg)
     if report_path is None:
         return code
     report = json.loads((report_path.parent / "report.json").read_text(encoding="utf-8"))
+    if report.get("kind") == "trials":
+        _print_trials_summary(report, report_path)
+        return code
     score = report.get("score")
     if score and score.get("mode") == "rubric":
         parts = [f"requirements {score['requirements_score']:.1f}" if score["requirements_score"] is not None else None,
@@ -223,6 +243,26 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"Warning: {w}")
     print(f"Report: {report_path}")
     return code
+
+
+def _print_trials_summary(report: dict, report_path: Path) -> None:
+    agg = report["aggregate"]
+    s, n = agg["score"], agg["trials_scored"]
+    for t in report["trials"]:
+        score = f"{t['final']:.1f} ({t['verdict']})" if t["final"] is not None else f"no score: {t['status']}"
+        print(f"  trial {t['trial']}: {score}")
+    if n:
+        spread = f" ± {s['se']:.1f} SE, 95% CI {s['ci95'][0]:.1f}-{s['ci95'][1]:.1f}" if s.get("se") is not None else ""
+        print(f"Score: {s['mean']:.1f}/100{spread} over {n}/{agg['trials_requested']} trials ({agg['verdict']})  "
+              f"[passed {agg['passes']}/{n}; pass@{n} {agg['pass_at'][str(n)]:.0%}; pass^{n} {agg['pass_hat'][str(n)]:.0%}]")
+    else:
+        print(f"No score: {report['status']} (no trial was scored)")
+    syn = report.get("synthesis")
+    if syn:
+        print(f"Cross-trial consistency: {syn['consistency']}")
+    for w in report.get("warnings", []):
+        print(f"Warning: {w}")
+    print(f"Report: {report_path}")
 
 
 def _cmd_task(args: argparse.Namespace) -> int:

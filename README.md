@@ -56,6 +56,7 @@ evalfw run --task ~/tasks/my-task --model claude-sonnet-5-5
 evalfw run --task ~/tasks/my-task --harness opencode -m AI-CAN/ntnx-laguna-s-2-1
 evalfw run --prompt task.md --expected expected.md --model claude-sonnet-5-5     # free mode
 evalfw run --prompt task.md --model gpt-5.5 --model-param reasoning=medium   # judge derives expectations
+evalfw run --task ~/tasks/my-task --model claude-sonnet-5-5 --trials 5        # 5 independent attempts, aggregated
 evalfw models                             # list model ids and parameters
 ```
 
@@ -72,6 +73,7 @@ evalfw models                             # list model ids and parameters
 | `--git-history` | `100` | Commits of HEAD's history in the executor's clone (`N` or `full`); other branches, tags and stashes are never copied |
 | `--user-weight` | `0.7` | Free mode: share of the score from your expected outcomes; the rest is judge-derived |
 | `--pass-threshold` | rubric's, else `70` | Score needed for PASS |
+| `--trials/-k` | `1` | Independent attempts at the task, aggregated into one report (see *Multiple trials*) |
 | `--timeout`, `--judge-timeout` | `30`, `20` minutes | Per-agent time limits |
 | `--out` | `~/.evalfw/runs` | Where run directories are written |
 | `--keep-workspace` | off | Keep the workspace clone after the run |
@@ -81,8 +83,41 @@ evalfw models                             # list model ids and parameters
 | `--setting-sources` | none | Cursor only: load ambient Cursor rules/skills (`project,user,...`); off for reproducibility |
 | `--no-preamble` | off | Send the prompt verbatim (default prepends a short "work non-interactively" note) |
 
-Exit codes: `0` scored, `2` configuration error, `3` no score (executor failed to start or judge failed),
-`130` interrupted.
+Exit codes: `0` scored (with `--trials`, at least one trial scored), `2` configuration error, `3` no score
+(executor failed to start or judge failed), `130` interrupted.
+
+## Multiple trials
+
+Agents are not deterministic: one run says little about how an agent does on a task. `--trials K` runs
+the task K times and reports on all of them:
+
+1. **Each trial is a complete, independent run.** It gets a fresh clone, its own sandbox, checks, judge
+   and score, and its own `trial-N/report.md`. The trials run one after another. The executor cannot
+   see earlier trials: the whole `--out` directory is hidden from it.
+2. **All trials are graded against the same criteria.** In task mode that is the frozen rubric. In free
+   mode the judge derives its criteria in the first trial. It is told they will be reused, so they must
+   not describe that attempt's own approach. Every later judge gets that list (`criteria.json`) and must
+   grade exactly those ids: it cannot add, drop, reword or reweight any. Otherwise each trial would be
+   scored on a different scale.
+3. **evalfw aggregates the scores.** Over the scored trials it reports the mean, SD, standard error,
+   a 95% confidence interval (Student's t), median, min and max. It also reports the pass rate and the
+   unbiased pass@j (at least one of j attempts passes) and pass^j (all j pass) for j = 1..n. The run's
+   verdict is the majority of the trials' verdicts, so a gate that fails in most trials is not averaged
+   away. A criteria × trials table shows each criterion's status in every trial, its met rate, and
+   whether the trials agree.
+4. **A judge reviews all the trials side by side** (`synthesis/`). The per-trial judges never see more
+   than one attempt. This judge reads every trial's diff, transcript and verdict, and reports:
+   - recurring strengths and failures,
+   - where trials diverge, and whether a divergence is a real difference in the work or the same work
+     graded differently,
+   - notes on each trial, and the best and worst trial,
+   - reliability risks.
+
+   Like every judge, it is not told the executor's harness or model, and it cannot change a score.
+
+Trials that end without a score (for example the judge failed) are listed but left out of the
+statistics. A run that is interrupted (Ctrl-C) still writes the aggregate report for the trials that
+finished.
 
 ## Tasks and rubrics
 
@@ -253,6 +288,17 @@ harnesses without shell or file tools (niva-agent, replay).
   judge/       prompt.md, transcript.jsonl, conversation.json, raw_output.md, turns.json, verdict.json
 ```
 
+With `--trials K`, every trial has the layout above in its own subdirectory, under an aggregate report:
+
+```
+~/.evalfw/runs/<timestamp>-<task-slug>/
+  report.md, report.json, run.json     aggregate (report.json has "kind": "trials")
+  inputs/prompt.md
+  criteria.json                        free mode: the criteria frozen from the first judged trial
+  synthesis/   prompt.md, transcript.jsonl, raw_output.md, verdict.json (the cross-trial review)
+  trial-1/ ... trial-K/                one complete run each (report.md, executor/, evidence/, judge/, ...)
+```
+
 ## Conversational agents: niva-agent
 
 `--harness niva-agent` evaluates the NIVA Conversational agent (the PC Agent, e.g.
@@ -316,7 +362,8 @@ comparing models or skills.
 ```
 evalfw/
   cli.py              argument parsing, `run` / `models`
-  runner.py           pipeline orchestration and report assembly
+  runner.py           pipeline orchestration and report assembly (single run, or K trials)
+  trials.py           multi-trial aggregation: score statistics, pass@k / pass^k, criteria × trials
   workspace.py        per-run clone (HEAD history only), change capture, judge tamper check, patch apply/restore
   sandbox.py          bwrap sandbox for the executor (what it can see), wrapper scripts
   leakscan.py         transcript scan for signs the executor looked for or saw hidden material
@@ -334,6 +381,7 @@ evalfw/
   judge/prompt.py     judge prompt + output schema
   judge/schema.py     JSON extraction and validation
   judge/judge.py      judge session with repair loop
+  judge/synthesis.py  cross-trial review of a multi-trial run (never changes scores)
   scoring.py          free-mode weighted scoring
   report.py           markdown rendering
 ```
