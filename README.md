@@ -84,7 +84,10 @@ evalfw models                             # list model ids and parameters
 | `--no-preamble` | off | Send the prompt verbatim (default prepends a short "work non-interactively" note) |
 
 Exit codes: `0` scored (with `--trials`, at least one trial scored), `2` configuration error, `3` no score
-(executor failed to start or judge failed), `130` interrupted.
+(executor failed to start or judge failed), `130` interrupted (Ctrl-C) or terminated (SIGTERM, SIGHUP).
+An interrupted or terminated run still removes its clone and writes its report (with `--trials`, the aggregate
+of the trials so far); only SIGKILL leaves nothing behind. To keep a long run alive after you close the
+terminal, start it with `setsid nohup evalfw run ... > run.log 2>&1 &`.
 
 ## Multiple trials
 

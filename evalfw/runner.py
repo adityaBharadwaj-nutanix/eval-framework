@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import shutil
+import signal
 import sys
 import time
 from collections import Counter
@@ -60,6 +61,40 @@ EXIT_INTERRUPTED = 130
 
 class ConfigError(Exception):
     pass
+
+
+class Terminated(KeyboardInterrupt):
+    """SIGTERM or SIGHUP, raised in the main thread so the run unwinds as it does for Ctrl-C.
+
+    A KeyboardInterrupt subclass on purpose: every place that turns Ctrl-C into a
+    partial report (removing the clone, writing report.json, the aggregate of a
+    multi-trial run) handles a kill too. SIGKILL cannot be caught.
+    """
+
+    def __init__(self, signum: int) -> None:
+        self.signum = signum
+        super().__init__(f"terminated by {signal.Signals(signum).name}")
+
+
+TERMINATE_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def install_signal_handlers() -> None:
+    """Turn SIGTERM/SIGHUP into ``Terminated``. Call from the main thread, before ``run_eval``."""
+
+    def handler(signum: int, frame: object) -> None:
+        # Once: a second SIGTERM kills at once (if the report writing hangs); a later SIGHUP, which
+        # comes when the terminal or session that started the run goes away, is ignored.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        raise Terminated(signum)
+
+    for signum in TERMINATE_SIGNALS:
+        signal.signal(signum, handler)
+
+
+def _interrupt_reason(e: BaseException) -> str:
+    return str(e) if isinstance(e, Terminated) else "interrupted by user"
 
 
 @dataclass
@@ -305,9 +340,9 @@ def _run_trial(
 
     try:
         _pipeline(st, setup.harness, setup.judge_harness, setup.prompt)
-    except KeyboardInterrupt:
-        st.status, st.error = "interrupted", "interrupted by user"
-        log("interrupted; writing partial report", tag="error", force=True)
+    except KeyboardInterrupt as e:
+        st.status, st.error = "interrupted", _interrupt_reason(e)
+        log(f"{st.error}; writing partial report", tag="error", force=True)
     except Exception as e:  # noqa: BLE001 - always leave a report behind
         st.status, st.error = "error", f"{type(e).__name__}: {e}"
         log(st.error, tag="error", force=True)
@@ -341,6 +376,7 @@ def _run_trials(cfg: EvalConfig, setup: _Setup, run_id: str, run_dir: Path, runs
     fixed: dict[str, list[dict[str, Any]]] | None = None
     frozen_from: int | None = None
     interrupted = False
+    interrupt_reason: str | None = None
     try:
         for i in range(1, cfg.trials + 1):
             name = f"trial-{i:0{width}d}"
@@ -348,7 +384,7 @@ def _run_trials(cfg: EvalConfig, setup: _Setup, run_id: str, run_dir: Path, runs
                             trial=i, fixed_criteria=fixed)
             states.append(st)
             if st.status == "interrupted":
-                interrupted = True
+                interrupted, interrupt_reason = True, st.error
                 break
             score = st.score or {}
             log(f"trial {i}/{cfg.trials}: {st.status}"
@@ -359,9 +395,9 @@ def _run_trials(cfg: EvalConfig, setup: _Setup, run_id: str, run_dir: Path, runs
                 write_json(run_dir / "criteria.json", {"frozen_from_trial": i, **fixed})
                 n = len(fixed["user_criteria"]) + len(fixed["judge_criteria"])
                 log(f"criteria frozen from trial {i} ({n} criteria); later trials are graded against them")
-    except KeyboardInterrupt:
-        interrupted = True
-        log("interrupted; writing the aggregate report", tag="error", force=True)
+    except KeyboardInterrupt as e:
+        interrupted, interrupt_reason = True, _interrupt_reason(e)
+        log(f"{interrupt_reason}; writing the aggregate report", tag="error", force=True)
 
     reports = [st.report for st in states if st.report is not None]
     rows = [trial_row(st.trial, st.report, str(st.report_path)) for st in states if st.report is not None]
@@ -394,9 +430,9 @@ def _run_trials(cfg: EvalConfig, setup: _Setup, run_id: str, run_dir: Path, runs
             synthesis, synthesis_judge = outcome.verdict, outcome.summary()
             if not outcome.ok:
                 warnings.append(f"cross-trial synthesis failed: {outcome.error}")
-        except KeyboardInterrupt:
-            interrupted = True
-            log("interrupted during the synthesis; writing the aggregate report", tag="error", force=True)
+        except KeyboardInterrupt as e:
+            interrupted, interrupt_reason = True, _interrupt_reason(e)
+            log(f"{interrupt_reason} during the synthesis; writing the aggregate report", tag="error", force=True)
     else:
         warnings.append(f"no cross-trial synthesis: only {judged} trial(s) were judged")
 
@@ -424,6 +460,7 @@ def _run_trials(cfg: EvalConfig, setup: _Setup, run_id: str, run_dir: Path, runs
         "finished_at": utc_now_iso(),
         "wall_time_s": round(time.monotonic() - started, 1),
         "status": status,
+        "error": interrupt_reason if interrupted else None,
         "warnings": warnings,
         "task": first.get("task") or {"title": setup.title, "prompt_path": str(cfg.prompt_path)},
         "question": setup.prompt if cfg.output_kind == OUTPUT_ANSWER else None,

@@ -544,6 +544,9 @@ def render_trials_markdown(r: dict[str, Any]) -> str:
     answer_mode = cfg.get("output_kind") == "answer"
     L: list[str] = [f"# Eval report: {r['task']['title']} ({r['aggregate']['trials_requested']} trials)", ""]
     L += _trials_header(r)
+    if r.get("error"):
+        L += [f"> **Run stopped early** ({r['error']}) after {r['aggregate']['trials_run']} of "
+              f"{r['aggregate']['trials_requested']} trials; the statistics cover the trials that finished.", ""]
     if r.get("warnings"):
         L += ["> **Warnings**", *[f"> - {w}" for w in r["warnings"]], ""]
     L += _synthesis(r)
