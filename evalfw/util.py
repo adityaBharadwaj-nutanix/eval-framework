@@ -23,7 +23,10 @@ def log(msg: str, *, tag: str = "evalfw", force: bool = False) -> None:
     if _QUIET and not force:
         return
     stamp = time.strftime("%H:%M:%S")
-    print(f"{stamp} [{tag}] {msg}", file=sys.stderr, flush=True)
+    try:
+        print(f"{stamp} [{tag}] {msg}", file=sys.stderr, flush=True)
+    except OSError:
+        pass  # stderr is gone (its terminal closed: SIGHUP); progress lines must not stop the report
 
 
 def utc_now_iso() -> str:

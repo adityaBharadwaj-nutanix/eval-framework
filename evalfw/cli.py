@@ -152,7 +152,7 @@ def _cmd_models(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    from evalfw.runner import EvalConfig, run_eval
+    from evalfw.runner import EvalConfig, install_signal_handlers, run_eval
     from evalfw.util import set_quiet
 
     from evalfw.task import TaskError, load_task
@@ -217,6 +217,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         sandbox_ro=[p.expanduser().resolve() for p in args.sandbox_ro],
         trials=args.trials,
     )
+    install_signal_handlers()  # a killed run (SIGTERM/SIGHUP) still writes its report, like Ctrl-C
     code, report_path = run_eval(cfg)
     if report_path is None:
         return code
