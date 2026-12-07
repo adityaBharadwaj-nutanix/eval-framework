@@ -193,6 +193,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     for w in report.get("warnings", []):
         print(f"Warning: {w}")
     print(f"Report: {report_path}")
+    html_path = report_path.with_name("report.html")
+    if html_path.exists():
+        print(f"HTML report: {html_path}")
     return code
 
 

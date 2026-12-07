@@ -27,6 +27,7 @@ from evalfw.harness.base import (
 )
 from evalfw.judge import JudgeContext, JudgeOutcome, run_judge
 from evalfw.report import render_markdown
+from evalfw.report_html import render_html
 from evalfw.rubric import score_rubric
 from evalfw.scoring import DEFAULT_PASS_THRESHOLD, compute_score
 from evalfw.task import Task, visibility_warning
@@ -470,4 +471,8 @@ def _write_report(st: _State) -> Path:
     write_json(st.run_dir / "report.json", report)
     md_path = st.run_dir / "report.md"
     write_text(md_path, render_markdown(report))
+    try:
+        write_text(st.run_dir / "report.html", render_html(report))
+    except Exception as e:  # noqa: BLE001 - report.md and report.json are already written
+        log(f"could not write report.html: {type(e).__name__}: {e}", tag="error", force=True)
     return md_path
