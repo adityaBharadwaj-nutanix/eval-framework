@@ -17,6 +17,8 @@ from pathlib import Path
 
 from evalfw.harness import available, get_harness
 from evalfw.harness.base import HarnessError, ModelSpec
+from evalfw.sandbox import DEFAULT_ISOLATION, ISOLATION_MODES, RO_ENV, RW_ENV
+from evalfw.workspace import DEFAULT_HISTORY_DEPTH
 from evalfw.scoring import DEFAULT_PASS_THRESHOLD, DEFAULT_USER_WEIGHT, normalize_user_weight
 
 DEFAULT_JUDGE_MODEL = "claude-opus-5-5"
@@ -37,6 +39,18 @@ def load_env_file(path: Path = ENV_FILE) -> None:
         os.environ.setdefault(key, value)
 
 
+def _history_depth(value: str) -> int | None:
+    if value.strip().lower() == "full":
+        return None
+    try:
+        n = int(value)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError("expected a number of commits (at least 1) or 'full'")
+    return n
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="evalfw", description="Evaluate an agent harness/model on a task with an LLM judge.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -54,12 +68,23 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--judge-param", action="append", default=[], metavar="KEY=VALUE", help="judge model parameter, repeatable")
     r.add_argument("--workspace", "-w", type=Path, default=None, help="git repo (or subdirectory) to run in (default: current directory)")
     r.add_argument("--clean", action="store_true", help="start from the last commit only; do not carry uncommitted/untracked changes")
+    r.add_argument("--git-history", type=_history_depth, default=DEFAULT_HISTORY_DEPTH, metavar="N|full",
+                   help="commits of HEAD's history in the executor's clone of the workspace (default: %(default)s); "
+                        "other branches and stashes are never copied")
     r.add_argument("--user-weight", type=float, default=None, help=f"free mode only: share of the score from user expected outcomes, 0-1 (default: {DEFAULT_USER_WEIGHT})")
     r.add_argument("--pass-threshold", type=float, default=None, help=f"score needed for PASS (default: the rubric's pass_threshold, else {DEFAULT_PASS_THRESHOLD:g})")
     r.add_argument("--timeout", type=float, default=30, help="executor timeout in minutes (default: 30)")
     r.add_argument("--judge-timeout", type=float, default=20, help="judge timeout in minutes (default: 20)")
     r.add_argument("--out", type=Path, default=Path(DEFAULT_OUT), help=f"directory for run outputs (default: {DEFAULT_OUT})")
-    r.add_argument("--keep-workspace", action="store_true", help="keep the git worktree after the run for inspection")
+    r.add_argument("--keep-workspace", action="store_true", help="keep the workspace clone after the run for inspection")
+    r.add_argument("--isolation", choices=ISOLATION_MODES, default=DEFAULT_ISOLATION,
+                   help="filesystem sandbox for the executor (default: %(default)s): it sees its clone of the workspace, its own "
+                        "install and the tools on PATH, but not $HOME, run outputs or task directories. "
+                        "'none' lets the executor read the rubric and hidden tests")
+    r.add_argument("--sandbox-rw", action="append", type=Path, default=[], metavar="PATH",
+                   help=f"extra path the sandboxed executor may write, repeatable (also ${RW_ENV}, {os.pathsep}-separated)")
+    r.add_argument("--sandbox-ro", action="append", type=Path, default=[], metavar="PATH",
+                   help=f"extra path the sandboxed executor may read, repeatable (also ${RO_ENV})")
     r.add_argument("--setting-sources", default=None, help="cursor only: load ambient Cursor settings, comma-separated: project,user,team,mdm,plugins,all (default: none). OpenCode always loads its own config")
     r.add_argument("--no-preamble", action="store_true", help="send the task prompt verbatim (no 'non-interactive' preamble)")
     r.add_argument("--skip-model-check", action="store_true", help="do not validate model ids against the harness model list")
@@ -164,12 +189,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
         timeout_s=args.timeout * 60,
         judge_timeout_s=args.judge_timeout * 60,
         carry_uncommitted=not args.clean,
+        history_depth=args.git_history,
         keep_workspace=args.keep_workspace,
         setting_sources=sources,
         preamble=not args.no_preamble,
         validate_models=not args.skip_model_check,
         task=task,
         pc_host=os.environ.get("PC_HOST") if args.harness == "niva-agent" else None,
+        isolation=args.isolation,
+        sandbox_rw=[p.expanduser().resolve() for p in args.sandbox_rw],
+        sandbox_ro=[p.expanduser().resolve() for p in args.sandbox_ro],
     )
     code, report_path = run_eval(cfg)
     if report_path is None:

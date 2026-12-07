@@ -50,6 +50,7 @@ from evalfw.harness.base import (
     ERROR,
     FINISHED,
     OUTPUT_ANSWER,
+    SANDBOX_NOT_NEEDED,
     STARTUP_ERROR,
     TIMEOUT,
     Harness,
@@ -254,6 +255,7 @@ def build_run_config(raw: dict[str, Any], *, agent_dir: Path, source_dir: Path |
 
 class NivaAgentHarness(Harness):
     name = "niva-agent"
+    sandbox_support = SANDBOX_NOT_NEEDED  # no shell or file tools; MCP calls only
     output_kind = OUTPUT_ANSWER
 
     def __init__(self, binary: str | None = None) -> None:
@@ -412,7 +414,6 @@ class _NivaSession(Session):
         if footer:
             (self._out_dir / "verifier_footer.md").write_text(footer + "\n", encoding="utf-8")
         items = re.search(r'items="(\d+)"', footer)
-        ops = [c.summary.split(" ", 2)[1] for c in pump.tool_calls if c.kind == "api_call" and " " in c.summary]
         return {
             **self._info,
             "axon_run_id": run_id,
@@ -425,7 +426,7 @@ class _NivaSession(Session):
             "pc_api_4xx": sum(v for k, v in by_status.items() if k.startswith("4")),
             "pc_api_5xx": sum(v for k, v in by_status.items() if k.startswith("5")),
             "pc_api_writes": [f"{c['method']} {c['path']}" for c in api_calls if c["method"] != "GET"],
-            "write_attempts": sorted({o for o in ops if WRITE_OP.match(o)}),
+            "write_attempts": write_attempts(pump.tool_calls),
             "read_only_rejections": pump.read_only_rejections,
             "tool_errors": sum(1 for c in pump.tool_calls if c.status == "error"),
             "skills_used": sorted(pump.skills),
@@ -620,6 +621,14 @@ class EventPump:
                 self._on_tool_call(tc)
             except Exception:  # noqa: BLE001 - progress output must not kill the run
                 pass
+
+
+def write_attempts(calls: list[ToolCall]) -> list[str]:
+    """State-changing operations the agent tried to run. Only the namespace *_execute tools run an
+    operation; getOperationSchema / listOperations naming a write operation only read its description."""
+    ops = {c.summary.split(" ", 2)[1] for c in calls
+           if c.kind == "api_call" and c.name.endswith("_execute") and " " in c.summary}
+    return sorted(o for o in ops if WRITE_OP.match(o))
 
 
 def _mcp_failed(preview: str) -> bool:

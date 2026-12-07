@@ -12,11 +12,15 @@ from pathlib import Path
 from typing import Any
 
 from evalfw import checks as checksmod
+from evalfw import leakscan
+from evalfw import sandbox as sbmod
 from evalfw import workspace as wsmod
 from evalfw.harness import get_harness
 from evalfw.harness.base import (
     OUTPUT_ANSWER,
     OUTPUT_WORKSPACE,
+    SANDBOX_BWRAP,
+    SANDBOX_NOT_NEEDED,
     STARTUP_ERROR,
     Harness,
     HarnessError,
@@ -69,6 +73,7 @@ class EvalConfig:
     timeout_s: float
     judge_timeout_s: float
     carry_uncommitted: bool = True
+    history_depth: int | None = wsmod.DEFAULT_HISTORY_DEPTH  # commits fetched into the clone; None: all
     keep_workspace: bool = False
     setting_sources: list[str] | None = None
     preamble: bool = True
@@ -76,6 +81,9 @@ class EvalConfig:
     task: Task | None = None
     pc_host: str | None = None  # niva-agent: the Prism Central under test (PC_HOST)
     output_kind: str = OUTPUT_WORKSPACE  # set from the harness
+    isolation: str = sbmod.DEFAULT_ISOLATION  # bwrap | none (see evalfw.sandbox)
+    sandbox_rw: list[Path] = field(default_factory=list)  # extra paths bound read-write
+    sandbox_ro: list[Path] = field(default_factory=list)  # extra paths bound read-only
 
     @property
     def threshold(self) -> float:
@@ -102,10 +110,12 @@ class EvalConfig:
             "timeout_s": self.timeout_s,
             "judge_timeout_s": self.judge_timeout_s,
             "carry_uncommitted": self.carry_uncommitted,
+            "history_depth": self.history_depth or "full",
             "keep_workspace": self.keep_workspace,
             "setting_sources": self.setting_sources,
             "executor_preamble": self.preamble,
             "output_kind": self.output_kind,
+            "isolation": self.isolation,
             **({"pc_host": self.pc_host} if self.pc_host else {}),
         }
 
@@ -121,6 +131,12 @@ class _State:
     error: str | None = None
     warnings: list[str] = field(default_factory=list)
     ws: wsmod.Workspace | None = None
+    wt_root: Path = field(default_factory=wsmod.worktree_root)
+    wt_dest: Path | None = None
+    bwrap: str | None = None  # bwrap executable when the executor runs sandboxed
+    sandbox: sbmod.Sandbox | None = None
+    isolation: dict[str, Any] = field(default_factory=lambda: {"mode": "none"})
+    leak_scan: dict[str, Any] | None = None
     exec_turn: TurnResult | None = None
     asked_at: str | None = None
     answered_at: str | None = None
@@ -202,7 +218,17 @@ def run_eval(cfg: EvalConfig) -> tuple[int, Path | None]:
         if cfg.validate_models:
             _check_model(harness, cfg.model, "executor")
             _check_model(judge_harness, cfg.judge_model, "judge")
-    except (ConfigError, HarnessError, wsmod.WorkspaceError, ValueError) as e:
+        bwrap = None
+        if cfg.isolation == "bwrap":
+            if harness.sandbox_support == SANDBOX_BWRAP:
+                bwrap = sbmod.check_available()
+            elif harness.sandbox_support != SANDBOX_NOT_NEEDED:
+                raise ConfigError(f"harness {harness.name!r} cannot run in a sandbox; pass --isolation none")
+        elif cfg.isolation == "none" and harness.sandbox_support == SANDBOX_BWRAP:
+            msg = "--isolation none: the executor can read run outputs and task directories (rubric, hidden tests)"
+            warnings.append(msg)
+            log(msg, tag="warning", force=True)
+    except (ConfigError, HarnessError, wsmod.WorkspaceError, sbmod.SandboxError, ValueError) as e:
         log(str(e), tag="error", force=True)
         return EXIT_CONFIG, None
 
@@ -213,7 +239,10 @@ def run_eval(cfg: EvalConfig) -> tuple[int, Path | None]:
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + slugify(title)
     run_dir = cfg.out_root.expanduser().resolve() / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
-    st = _State(cfg=cfg, run_id=run_id, run_dir=run_dir, title=title, expected_text=expected, warnings=warnings)
+    st = _State(cfg=cfg, run_id=run_id, run_dir=run_dir, title=title, expected_text=expected, warnings=warnings,
+                bwrap=bwrap)
+    if cfg.isolation == "bwrap" and bwrap is None:
+        st.isolation = {"mode": "not_needed", "reason": f"{harness.name} has no shell or file tools"}
     write_text(run_dir / "inputs" / "prompt.md", prompt)
     write_json(run_dir / "run.json", {"run_id": run_id, "created_at": st.created_at, "config": cfg.to_dict()})
     log(f"run {run_id} -> {run_dir}")
@@ -227,11 +256,14 @@ def run_eval(cfg: EvalConfig) -> tuple[int, Path | None]:
         st.status, st.error = "error", f"{type(e).__name__}: {e}"
         log(st.error, tag="error", force=True)
     finally:
-        if st.ws is not None:
-            if cfg.keep_workspace:
-                log(f"workspace kept at {st.ws.path} (remove with: git -C {st.ws.source_root} worktree remove --force {st.ws.path})")
-            else:
+        if st.ws is not None and cfg.keep_workspace:
+            shutil.rmtree(st.ws.path.parent / SANDBOX_SCRATCH, ignore_errors=True)
+            log(f"workspace kept at {st.ws.path} (remove with: rm -rf {st.ws.path.parent})")
+        else:
+            if st.ws is not None:
                 wsmod.cleanup(st.ws)
+            if st.wt_dest is not None:
+                wsmod.remove_worktree_parent(st.wt_dest, st.wt_root)
         report_path = _write_report(st)
 
     if st.status == "interrupted":
@@ -242,14 +274,28 @@ def run_eval(cfg: EvalConfig) -> tuple[int, Path | None]:
 def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str) -> None:
     cfg = st.cfg
 
-    # 1. Workspace
-    st.ws = wsmod.prepare(cfg.workspace, st.run_dir / "workspace", carry_uncommitted=cfg.carry_uncommitted)
+    # 1. Workspace: a fresh clone (HEAD's history only) away from the run directory, so the
+    #    executor finds neither run outputs (rubric, verify/, earlier runs) next to it nor other
+    #    branches of the source repo in git.
+    st.wt_dest = wsmod.new_worktree_dest(cfg.workspace, st.wt_root)
+    st.ws = wsmod.prepare(cfg.workspace, st.wt_dest, carry_uncommitted=cfg.carry_uncommitted,
+                          history_depth=cfg.history_depth)
     carried = []
     if st.ws.carried_tracked_changes:
         carried.append("tracked changes")
     if st.ws.carried_untracked_files:
         carried.append(f"{st.ws.carried_untracked_files} untracked files")
-    log(f"worktree ready at {st.ws.path} (baseline {st.ws.baseline[:12]}{'; carried ' + ', '.join(carried) if carried else ''})")
+    depth = f"{cfg.history_depth} commits of history" if cfg.history_depth else "full history"
+    log(f"workspace cloned to {st.ws.path} ({depth}; baseline {st.ws.baseline[:12]}{'; carried ' + ', '.join(carried) if carried else ''})")
+    if st.bwrap is not None:
+        st.sandbox = _make_sandbox(st)
+        st.isolation = st.sandbox.to_dict()
+        log(f"sandbox: bwrap ({len(st.sandbox.rw)} read-write, {len(st.sandbox.ro)} read-only paths; $HOME and run "
+            "outputs hidden)")
+        for skipped in st.sandbox.skipped:
+            msg = f"sandbox: not binding {skipped}"
+            st.warnings.append(msg)
+            log(msg, tag="warning", force=True)
 
     # 2. Executor (never sees the expected outcomes; they are written to disk only afterwards)
     exec_dir = st.run_dir / "executor"
@@ -270,6 +316,7 @@ def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str)
                 transcript_path=exec_dir / "transcript.jsonl",
                 setting_sources=cfg.setting_sources,
                 on_tool_call=on_tool,
+                sandbox=st.sandbox,
             )
         ) as session:
             st.exec_turn = session.send(full_prompt, cfg.timeout_s)
@@ -290,6 +337,7 @@ def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str)
     log(f"changes: {st.changes.files_changed} files, +{st.changes.insertions}/-{st.changes.deletions}")
     if st.expected_text is not None:
         write_text(st.run_dir / "inputs" / "expected.md", st.expected_text)
+    _scan_for_leaks(st, harness, full_prompt)
 
     if st.exec_turn.status == STARTUP_ERROR:
         st.status, st.error = "executor_failed_to_start", st.exec_turn.error
@@ -358,6 +406,72 @@ def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str)
     st.status = "completed"
 
 
+SANDBOX_SCRATCH = "sandbox"
+
+
+def _scan_for_leaks(st: _State, harness: Harness, sent_prompt: str) -> None:
+    """Did the executor look for, or see, hidden material? Recorded and warned about; never scored."""
+    if harness.sandbox_support == SANDBOX_NOT_NEEDED:
+        st.leak_scan = {"status": "skipped", "reason": f"{harness.name} has no shell or file tools"}
+        return
+    cfg, ws, exec_dir = st.cfg, st.ws, st.run_dir / "executor"
+    hidden = [("run outputs", st.run_dir.parent), ("source repository", ws.source_root)]
+    if cfg.task is not None:
+        hidden.append(("task directory", cfg.task.dir))
+    if cfg.expected_path is not None:
+        hidden.append(("expected outcomes", cfg.expected_path))
+    try:
+        st.leak_scan = leakscan.run_scan(
+            transcript=exec_dir / "transcript.jsonl",
+            conversation=exec_dir / "conversation.json",
+            commands=[c.command for c in st.exec_turn.tool_calls if c.kind == "command" and c.command],
+            prompt=sent_prompt,
+            hidden=hidden,
+            wt_root=st.wt_root,
+            own_dir=ws.path.parent,
+            home=Path.home(),
+            rubric=cfg.task.rubric.to_dict() if cfg.task else None,
+            expected=st.expected_text,
+            verify_dir=cfg.task.verify_dir if cfg.task else None,
+            task_dir=cfg.task.dir if cfg.task else None,
+            repo=ws.path,
+            rev=ws.baseline,
+        )
+    except Exception as e:  # noqa: BLE001 - the scan must never sink a run
+        st.leak_scan = {"status": "error", "error": f"{type(e).__name__}: {e}"}
+        st.warnings.append(f"leak scan failed: {e}")
+        return
+    write_json(st.run_dir / "evidence" / "leak_scan.json", st.leak_scan)
+    findings = st.leak_scan["findings"]
+    if findings:
+        kinds = ", ".join(sorted({f["kind"] for f in findings}))
+        msg = (f"leak scan: {len(findings)} sign(s) that the executor looked for or saw hidden material ({kinds}); "
+               "see the Leak scan section")
+        st.warnings.append(msg)
+        log(msg, tag="warning", force=True)
+        for f in findings:
+            log(f"  {f['kind']}: {f['detail']} [{f['where']}]", tag="warning", force=True)
+    else:
+        log("leak scan: clean")
+
+
+def _make_sandbox(st: _State) -> sbmod.Sandbox:
+    """The executor's view: its clone, tools and caches; never run outputs, the task or the source repo."""
+    cfg, ws = st.cfg, st.ws
+    home = Path.home()
+    hide = [st.run_dir.parent, st.wt_root, ws.source_root]
+    if cfg.task is not None:
+        hide.append(cfg.task.dir)
+    if cfg.expected_path is not None:
+        hide.append(cfg.expected_path)
+    rw = [ws.path, *(Path(p).expanduser() for p in sbmod.DEFAULT_RW),
+          *sbmod.paths_from_env(sbmod.RW_ENV), *cfg.sandbox_rw]
+    ro = [*(Path(p).expanduser() for p in sbmod.DEFAULT_RO), *sbmod.path_tool_roots(home),
+          *sbmod.paths_from_env(sbmod.RO_ENV), *cfg.sandbox_ro]
+    return sbmod.Sandbox.build(scratch=ws.path.parent / SANDBOX_SCRATCH, rw=rw, ro=ro, hide=hide, home=home,
+                               bwrap=st.bwrap or "bwrap")
+
+
 def _run_checks(st: _State) -> None:
     task, ws = st.cfg.task, st.ws
     write_json(st.run_dir / "inputs" / "rubric.json", task.rubric.to_dict())
@@ -412,6 +526,7 @@ def _write_report(st: _State) -> Path:
         "PC API calls": str(st.run_dir / "executor" / "api_calls.json"),
         "LLM requests/responses": str(st.run_dir / "executor" / "llm-boundary.jsonl"),
         "changes patch": str(st.run_dir / "evidence" / "changes.patch"),
+        "leak scan": str(st.run_dir / "evidence" / "leak_scan.json"),
         "judge prompt": str(st.run_dir / "judge" / "prompt.md"),
         "judge transcript": str(st.run_dir / "judge" / "transcript.jsonl"),
         "judge raw output": str(st.run_dir / "judge" / "raw_output.md"),
@@ -463,6 +578,8 @@ def _write_report(st: _State) -> Path:
         },
         "changes": ch.to_dict() if ch else {},
         "workspace": st.ws.to_dict() if st.ws else {},
+        "isolation": st.isolation,
+        "leak_scan": st.leak_scan,
         "judge": judge_summary,
         "verdict": st.judge.verdict if st.judge else None,
         "artifacts": artifacts,

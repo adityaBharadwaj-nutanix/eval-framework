@@ -9,7 +9,7 @@ validate: checks a task directory before it is used for comparisons.
      ("baseline": "pass", it guards existing behaviour, like PASS_TO_PASS).
   No model is called. For judge anchors, run the replay harness (printed at the end).
 
-draft: asks an LLM agent (read-only, in a throwaway worktree of the workspace) to draft a
+draft: asks an LLM agent (read-only, in a throwaway clone of the workspace) to draft a
   rubric from the prompt, optional author notes and optional reference patch. The result is
   marked ``"draft": true`` and `evalfw run` refuses it until a human has reviewed it.
 """

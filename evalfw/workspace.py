@@ -1,26 +1,37 @@
-"""Isolated per-run workspaces backed by ``git worktree``.
+"""Isolated per-run workspaces: a fresh, self-contained clone of the source repo.
 
 Flow:
 1. ``prepare``: the source directory must be inside a git repo with at least
-   one commit. We add a detached worktree at the source HEAD, optionally carry
-   over uncommitted + untracked changes, and record a *baseline* commit inside
-   the worktree. Everything the agent does is measured against that baseline,
+   one commit. We make a new repository, fetch only the source HEAD commit and
+   its history (up to a depth), check it out detached, optionally carry over
+   uncommitted + untracked changes, and record a *baseline* commit inside it. Everything the agent does is measured against that baseline,
    so your pre-existing local changes are never attributed to the agent.
 2. ``capture_changes``: after the executor, stage everything and record a
    *result* commit; write the patch / stat / name-status as evidence.
-3. ``check_untouched``: after the judge, verify the worktree still matches the
+3. ``check_untouched``: after the judge, verify the clone still matches the
    result commit; anything else is a judge side effect and is reported.
-4. ``cleanup``: remove the worktree (unless kept).
+4. ``cleanup``: remove the clone (unless kept).
+
+Why a clone and not ``git worktree``: a worktree shares the source repo's
+object store and refs, so ``git log --all`` (other branches, stashes, reflogs,
+remote-tracking refs) could show the agent a later fix. The clone holds only
+HEAD's ancestry, has no remotes, and nothing in it points back at the source.
+It is fetched over ``file://`` (a new pack, never hard links to the source's
+objects). Its history is shallow by default (``DEFAULT_HISTORY_DEPTH``
+commits): a full clone of a large repo takes minutes and gigabytes per run.
+
+The source repo is only read; nothing is written to it.
 
 Commits are made with a fixed identity, hooks disabled and no signing, so the
-user's git config never interferes. They live on a detached HEAD, so no refs
-are left behind in the source repo.
+user's git config never interferes.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,8 +44,40 @@ _GIT_ISOLATION = [
 ]
 
 
+# Commits of history fetched into a run's clone; None means all of HEAD's ancestry.
+DEFAULT_HISTORY_DEPTH = 100
+
+# Worktrees live away from run outputs (rubric, verify/, earlier runs): an agent
+# that looks at `..` from its worktree must not find them.
+WORKTREE_ROOT_ENV = "EVALFW_WORKTREE_ROOT"
+DEFAULT_WORKTREE_ROOT = "~/.cache/evalfw/worktrees"
+
+
 class WorkspaceError(Exception):
     pass
+
+
+def worktree_root() -> Path:
+    return Path(os.environ.get(WORKTREE_ROOT_ENV) or DEFAULT_WORKTREE_ROOT).expanduser().resolve()
+
+
+def new_worktree_dest(source: Path, root: Path | None = None) -> Path:
+    """A fresh location for a run's worktree: ``<root>/<random>/<repo name>``.
+
+    The random parent (mode 0700) holds nothing else but evalfw's sandbox
+    scratch files; remove it with ``remove_worktree_parent`` after ``cleanup``.
+    """
+    top, *_ = resolve_repo(source)
+    root = (root or worktree_root()).expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="", dir=root)) / top.name
+
+
+def remove_worktree_parent(dest: Path, root: Path) -> None:
+    """Delete the random parent made by ``new_worktree_dest`` (after ``cleanup``)."""
+    parent = dest.parent
+    if parent.parent == root.expanduser().resolve():
+        shutil.rmtree(parent, ignore_errors=True)
 
 
 def git(
@@ -68,11 +111,12 @@ class Workspace:
     source_subdir: str  # where the command was pointed, relative to source_root
     source_head: str
     source_branch: str | None
-    path: Path  # worktree root
+    path: Path  # root of the run's clone
     agent_cwd: Path  # path / source_subdir
     baseline: str
     carried_tracked_changes: bool = False
     carried_untracked_files: int = 0
+    history_depth: int | None = None  # None: full history
     result_commit: str | None = None
     removed: bool = False
 
@@ -88,6 +132,8 @@ class Workspace:
             "result_commit": self.result_commit,
             "carried_tracked_changes": self.carried_tracked_changes,
             "carried_untracked_files": self.carried_untracked_files,
+            "method": "clone",
+            "history_depth": self.history_depth or "full",
             "worktree_removed": self.removed,
         }
 
@@ -140,12 +186,19 @@ def resolve_repo(source: Path) -> tuple[Path, str, str, str | None]:
     return top, str(src.relative_to(top)), head.stdout.strip(), branch
 
 
-def prepare(source: Path, dest: Path, *, carry_uncommitted: bool = True) -> Workspace:
+def prepare(source: Path, dest: Path, *, carry_uncommitted: bool = True,
+            history_depth: int | None = DEFAULT_HISTORY_DEPTH) -> Workspace:
     top, subdir, head, branch = resolve_repo(source)
     if dest.exists():
-        raise WorkspaceError(f"worktree destination {dest} already exists")
+        raise WorkspaceError(f"workspace destination {dest} already exists")
+    if history_depth is not None and history_depth < 1:
+        raise WorkspaceError(f"history depth must be at least 1 (got {history_depth})")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    git(["worktree", "add", "--detach", str(dest), head], top)
+    try:
+        _clone_head(top, head, dest, history_depth)
+    except Exception:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
 
     ws = Workspace(
         source_root=top,
@@ -155,6 +208,7 @@ def prepare(source: Path, dest: Path, *, carry_uncommitted: bool = True) -> Work
         path=dest,
         agent_cwd=(dest / subdir) if subdir not in ("", ".") else dest,
         baseline=head,
+        history_depth=history_depth,
     )
     try:
         if carry_uncommitted:
@@ -170,13 +224,24 @@ def prepare(source: Path, dest: Path, *, carry_uncommitted: bool = True) -> Work
     return ws
 
 
+def _clone_head(top: Path, head: str, dest: Path, history_depth: int | None) -> None:
+    """A new repo at ``dest`` holding ``head`` and its history only: no other refs, no remote."""
+    git(["init", "-q", str(dest)], top)
+    depth = [f"--depth={history_depth}"] if history_depth else []
+    # file:// makes git pack only what is reachable from `head` instead of hard-linking every object.
+    git(["-c", "protocol.version=2", "fetch", "-q", "--no-tags", "--no-write-fetch-head", *depth,
+         top.as_uri(), head], dest)
+    git(["checkout", "-q", "--detach", head], dest)
+    git(["reflog", "expire", "--expire=all", "--all"], dest, check=False)
+
+
 def _carry_changes(ws: Workspace) -> None:
     patch = git(["diff", "HEAD", "--binary"], ws.source_root, binary=True).stdout
     if patch:
         applied = git(["apply", "--binary", "--whitespace=nowarn", "-"], ws.path, input=patch, check=False)
         if applied.returncode != 0:
             raise WorkspaceError(
-                "could not carry uncommitted changes into the worktree "
+                "could not carry uncommitted changes into the workspace clone "
                 f"({applied.stderr.decode(errors='replace').strip()}); commit/stash them or use --clean"
             )
         ws.carried_tracked_changes = True
@@ -269,7 +334,7 @@ def restore_result(ws: Workspace) -> list[str]:
 
 
 def apply_patch(repo_dir: Path, patch: Path) -> list[str]:
-    """Apply a patch (paths relative to ``repo_dir``) inside a git worktree; return touched paths."""
+    """Apply a patch (paths relative to ``repo_dir``) inside a git work tree; return touched paths."""
     top = Path(_out(["rev-parse", "--show-toplevel"], repo_dir))
     prefix = _out(["rev-parse", "--show-prefix"], repo_dir).rstrip("/")
     args = ["apply", "--whitespace=nowarn"] + ([f"--directory={prefix}"] if prefix else [])
@@ -286,8 +351,5 @@ def apply_patch(repo_dir: Path, patch: Path) -> list[str]:
 def cleanup(ws: Workspace) -> None:
     if ws.removed:
         return
-    git(["worktree", "remove", "--force", str(ws.path)], ws.source_root, check=False)
-    if ws.path.exists():
-        shutil.rmtree(ws.path, ignore_errors=True)
-    git(["worktree", "prune"], ws.source_root, check=False)
+    shutil.rmtree(ws.path, ignore_errors=True)
     ws.removed = True

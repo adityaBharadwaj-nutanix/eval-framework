@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from evalfw.harness.base import HarnessError, ModelSpec, TranscriptWriter
-from evalfw.harness.niva import EventPump, build_run_config, leak_signals, parse_mcp_logs
+from evalfw.harness.niva import EventPump, build_run_config, leak_signals, normalize_tool_call, parse_mcp_logs, write_attempts
 from evalfw.judge.prompt import JudgeContext, build_judge_prompt
 from evalfw.rubric import parse_rubric
 
@@ -217,3 +217,15 @@ def test_verifier_footer_is_split_from_answer():
     assert split_verifier_footer("plain answer") == ("plain answer", "")
     # an unterminated footer (truncated output) is still removed
     assert split_verifier_footer("ok\n<verifier_footer items=\"1\">\n • x")[0] == "ok"
+
+
+def test_write_attempts_ignore_schema_lookups():
+    calls = [
+        normalize_tool_call("mcp__nutanix-v4__getOperationSchema", {"operation": "manageAlert"}, False, '{"ok": true}'),
+        normalize_tool_call("mcp__nutanix-v4__listOperations", {}, False, '{"ok": true}'),
+        normalize_tool_call("mcp__nutanix-v4__monitoring_execute", {"operation": "listAlerts"}, False, '{"ok": true}'),
+    ]
+    assert write_attempts(calls) == []
+    calls.append(normalize_tool_call("mcp__nutanix-v4__monitoring_execute", {"operation": "manageAlert"}, True,
+                                     '{"ok": false, "error": {"code": "read_only_mode"}}'))
+    assert write_attempts(calls) == ["manageAlert"]

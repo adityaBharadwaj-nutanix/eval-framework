@@ -27,6 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from evalfw.sandbox import Sandbox
 from evalfw.util import utc_now_iso
 
 # Terminal statuses for one turn.
@@ -90,6 +91,7 @@ class SessionConfig:
     extra_dirs: list[Path] = field(default_factory=list)
     setting_sources: list[str] | None = None
     on_tool_call: Callable[[ToolCall], None] | None = None
+    sandbox: Sandbox | None = None  # run the agent's tools inside this filesystem sandbox
 
 
 @dataclass
@@ -141,9 +143,15 @@ OUTPUT_WORKSPACE = "workspace"
 OUTPUT_ANSWER = "answer"
 
 
+SANDBOX_BWRAP = "bwrap"  # open_session honours SessionConfig.sandbox
+SANDBOX_NOT_NEEDED = "not_needed"  # the agent has no shell or file tools (or is not an agent)
+SANDBOX_UNSUPPORTED = "unsupported"
+
+
 class Harness(abc.ABC):
     name: str = "base"
     output_kind: str = OUTPUT_WORKSPACE
+    sandbox_support: str = SANDBOX_UNSUPPORTED
 
     def bind_workspace(self, path: Path) -> None:
         """Called with the user's workspace before ``preflight``/``list_models``.

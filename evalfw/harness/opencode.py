@@ -15,6 +15,13 @@ explicitly deny (nobody can answer prompts in a headless run). Per-role
 overrides are merged on top of the user's config via ``OPENCODE_CONFIG_CONTENT``.
 Ambient OpenCode config (rules, agents, MCP servers) is always loaded; the
 Cursor-only ``--setting-sources`` flag does not apply.
+
+Sandbox: with the launcher, only the real ``opencode`` process (which runs the
+agent's tools) goes inside bwrap; the launcher itself runs outside, with its
+credentials, and is pointed at a wrapper script through ``OPENCODE_REAL_BIN``.
+The harness's state directory (its session database) is bound read-write, its
+config directory and install root read-only. MCP servers or plugins that live
+elsewhere under ``$HOME`` need ``--sandbox-ro``.
 """
 
 from __future__ import annotations
@@ -25,6 +32,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -35,6 +43,7 @@ from evalfw.harness.base import (
     FINISHED,
     STARTUP_ERROR,
     TIMEOUT,
+    SANDBOX_BWRAP,
     Harness,
     HarnessError,
     Session,
@@ -95,18 +104,64 @@ def _resolve_bin() -> str | None:
 
 
 def _run_cli(binary: str, args: list[str], timeout_s: float, cwd: str | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [binary, *args],
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-    )
+    """Run an opencode subcommand; stdout is read from a temporary file, not a pipe.
+
+    opencode exits without draining a piped stdout, which cuts large output
+    (``export`` of a long session) off after 64-128 KB.
+    """
+    with tempfile.TemporaryFile() as out:
+        cp = subprocess.run([binary, *args], cwd=cwd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.PIPE,
+                            timeout=timeout_s)
+        out.seek(0)
+        cp.stdout = out.read().decode("utf-8", errors="replace")
+    cp.stderr = cp.stderr.decode("utf-8", errors="replace")
+    return cp
+
+
+def export_session(binary: str, session_id: str, cwd: Path, timeout_s: float = 120) -> Any:
+    """``opencode export <id>`` as JSON (the launcher may print notices before it)."""
+    cp = _run_cli(binary, ["export", session_id], timeout_s, cwd=str(cwd))
+    return parse_export(cp.stdout, cp.returncode, cp.stderr)
+
+
+def parse_export(text: str, returncode: int = 0, stderr: str = "") -> Any:
+    start = 0 if text.startswith("{") else text.find("\n{") + 1
+    if start == 0 and not text.startswith("{"):
+        raise ValueError(f"no JSON in export output (exit {returncode}): {_oneline(stderr or text, 300)}")
+    return json.JSONDecoder().raw_decode(text, start)[0]
+
+
+def _launcher_sandbox_paths(launcher: str) -> tuple[Path, list[Path], list[Path]]:
+    """(real opencode binary, read-write paths, read-only paths) for the nutanix-harness launcher.
+
+    Mirrors the launcher's own defaults and overrides (flavor, state/config dirs).
+    """
+    home = Path.home()
+    env = os.environ
+    develop = (env.get("NUTANIX_HARNESS_FLAVOR") or
+               ("develop" if Path(launcher).name == f"{_WRAPPER}-develop" else "production")) == "develop"
+    sfx = "-develop" if develop else ""
+    state = Path(env.get("OPENCODE_HARNESS_STATE_DIR") or home / f".local/share/opencode-harness{sfx}")
+    config = Path(env.get("OPENCODE_CONFIG_DIR") or home / f".config/nutanix-harness{sfx}")
+    real = Path(env.get("OPENCODE_REAL_BIN") or env.get("OPENCODE_REAL_BINARY")
+                or home / f".opencode{sfx}/bin/opencode")
+    rw = [state] + [Path(env[k]) for k in ("OPENCODE_DATA_DIR", "OPENCODE_HARNESS_AUDIT_DIR",
+                                           "OPENCODE_HARNESS_TMPDIR") if env.get(k)]
+    real = Path(os.path.realpath(real))
+    return real, rw, [config, real.parent.parent]
+
+
+def _raw_sandbox_paths(binary: str) -> tuple[list[Path], list[Path]]:
+    """(read-write, read-only) paths for a raw ``opencode`` binary (XDG defaults)."""
+    home = Path.home()
+    real = Path(os.path.realpath(shutil.which(binary) or binary))
+    rw = [home / ".local/share/opencode", home / ".local/state/opencode", home / ".cache/opencode"]
+    return rw, [home / ".config/opencode", real.parent.parent]
 
 
 class OpenCodeHarness(Harness):
     name = "opencode"
+    sandbox_support = SANDBOX_BWRAP
 
     def __init__(self, binary: str | None = None) -> None:
         self._bin = binary or _resolve_bin()
@@ -146,7 +201,19 @@ class OpenCodeHarness(Harness):
             raise HarnessError(
                 f"unsupported opencode model param(s) {', '.join(unknown)}; supported: {', '.join(sorted(_PARAM_FLAGS))}"
             )
-        return _OpenCodeSession(self._bin, cfg)
+        session = _OpenCodeSession(self._bin, cfg)
+        if cfg.sandbox is not None:
+            if self.is_wrapper:
+                real, rw, ro = _launcher_sandbox_paths(self._bin)
+                if not real.is_file():
+                    raise HarnessError(f"real opencode binary {real} not found (set OPENCODE_REAL_BIN)")
+                sb = cfg.sandbox.extended(rw=rw, ro=[*ro, *cfg.extra_dirs])
+                session.env_overrides["OPENCODE_REAL_BIN"] = str(sb.write_wrapper("opencode", [str(real)], chdir=cfg.cwd))
+            else:
+                rw, ro = _raw_sandbox_paths(self._bin)
+                sb = cfg.sandbox.extended(rw=rw, ro=[*ro, *cfg.extra_dirs])
+                session.command_prefix = [*sb.argv(chdir=cfg.cwd), "--"]
+        return session
 
 
 def _parse_models(text: str) -> list[dict[str, Any]]:
@@ -185,9 +252,11 @@ class _OpenCodeSession(Session):
         self._stderr_path = cfg.transcript_path.with_name(cfg.transcript_path.stem + ".stderr.log")
         self._session_id: str | None = None
         self._conversation: Any = None
+        self.command_prefix: list[str] = []  # bwrap prefix (raw opencode in a sandbox)
+        self.env_overrides: dict[str, str] = {}  # e.g. OPENCODE_REAL_BIN (launcher in a sandbox)
 
     def _command(self) -> list[str]:
-        cmd = [self._bin, "run", "--format", "json", "--auto", "--thinking", "-m", self._cfg.model.id,
+        cmd = [*self.command_prefix, self._bin, "run", "--format", "json", "--auto", "--thinking", "-m", self._cfg.model.id,
                "--dir", str(self._cfg.cwd), "--title", f"evalfw-{self._cfg.role}"]
         for k, v in sorted(self._cfg.model.params.items()):
             cmd += [_PARAM_FLAGS[k], v]
@@ -213,12 +282,13 @@ class _OpenCodeSession(Session):
             except ValueError:
                 pass
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps(overlay)
+        env.update(self.env_overrides)
         return env
 
     def send(self, prompt: str, timeout_s: float) -> TurnResult:
         cmd = self._command()
         self._transcript.write({"type": "user", "text": prompt})
-        self._transcript.write({"type": "status", "text": "spawn " + " ".join(cmd[1:])})
+        self._transcript.write({"type": "status", "text": "spawn " + " ".join(cmd[len(self.command_prefix) + 1:])})
         started = time.monotonic()
         stderr_fh = self._stderr_path.open("a", encoding="utf-8")
         try:
@@ -291,11 +361,7 @@ class _OpenCodeSession(Session):
         if not self._session_id:
             return
         try:
-            cp = _run_cli(self._bin, ["export", self._session_id], 120, cwd=str(self._cfg.cwd))
-            start = cp.stdout.find("\n{")
-            payload = cp.stdout if cp.stdout.startswith("{") else cp.stdout[start + 1:] if start >= 0 else ""
-            if payload:
-                self._conversation = json.loads(payload)
+            self._conversation = export_session(self._bin, self._session_id, self._cfg.cwd)
         except Exception as e:  # noqa: BLE001 - conversation export is best effort
             self._transcript.write({"type": "status", "text": f"export failed: {e}"})
 

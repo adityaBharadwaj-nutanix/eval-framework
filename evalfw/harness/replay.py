@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from evalfw.harness.base import ERROR, FINISHED, Harness, HarnessError, Session, SessionConfig, ToolCall, TranscriptWriter, TurnResult
+from evalfw.harness.base import ERROR, FINISHED, SANDBOX_NOT_NEEDED, Harness, HarnessError, Session, SessionConfig, ToolCall, TranscriptWriter, TurnResult
 
 MODELS = [
     {"id": "noop", "display_name": "No changes", "params": {}},
@@ -23,6 +23,7 @@ MODELS = [
 
 class ReplayHarness(Harness):
     name = "replay"
+    sandbox_support = SANDBOX_NOT_NEEDED  # applies a patch; no agent
 
     def list_models(self) -> list[dict[str, Any]]:
         return MODELS

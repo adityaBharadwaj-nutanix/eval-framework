@@ -12,6 +12,7 @@ import os
 import threading
 import time
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 from evalfw.harness.base import (
@@ -20,6 +21,7 @@ from evalfw.harness.base import (
     FINISHED,
     STARTUP_ERROR,
     TIMEOUT,
+    SANDBOX_BWRAP,
     Harness,
     HarnessError,
     Session,
@@ -56,6 +58,11 @@ JUDGE_BLOCKED_TOOLS = [
     "task",
 ]
 
+# User-level Cursor settings bound read-only into the sandbox when
+# --setting-sources asks for them. Not the rest of ~/.cursor: projects/, plans/
+# and sdk-agent-store/ hold earlier conversations, including judge runs.
+_USER_SETTING_PATHS = ("rules", "commands", "skills", "agents", "plugins", "mcp.json")
+
 _TOOL_KINDS = {
     "shell": "command",
     "edit": "file_edit",
@@ -71,6 +78,7 @@ _TOOL_KINDS = {
 
 class CursorHarness(Harness):
     name = "cursor"
+    sandbox_support = SANDBOX_BWRAP
 
     def __init__(self, api_key: str | None = None) -> None:
         self._api_key = api_key or os.environ.get(API_KEY_ENV)
@@ -120,24 +128,50 @@ class CursorHarness(Harness):
             local_kwargs["dirs"] = [str(cfg.cwd), *(str(d) for d in cfg.extra_dirs)]
         if cfg.setting_sources:
             local_kwargs["setting_sources"] = cfg.setting_sources
+        options = AgentOptions(
+            api_key=self._api_key,
+            model=model,
+            name=f"evalfw-{cfg.role}",
+            local=LocalAgentOptions(**local_kwargs),
+            disallowed_tools=JUDGE_BLOCKED_TOOLS if cfg.read_only else EXECUTOR_BLOCKED_TOOLS,
+        )
+        client = None
         try:
-            agent = Agent.create(
-                AgentOptions(
-                    api_key=self._api_key,
-                    model=model,
-                    name=f"evalfw-{cfg.role}",
-                    local=LocalAgentOptions(**local_kwargs),
-                    disallowed_tools=JUDGE_BLOCKED_TOOLS if cfg.read_only else EXECUTOR_BLOCKED_TOOLS,
-                )
-            )
+            if cfg.sandbox is not None:
+                client = _sandboxed_client(cfg)
+            agent = Agent.create(options, client=client)
         except CursorSDKError as e:
+            if client is not None:
+                client.close()
             raise HarnessError(f"cursor agent failed to start: {e}") from e
-        return _CursorSession(agent, cfg)
+        return _CursorSession(agent, cfg, client)
+
+
+def _sandboxed_client(cfg: SessionConfig) -> Any:
+    """A Cursor client whose bridge (and so every tool the agent runs) is inside ``cfg.sandbox``.
+
+    The default client's bridge is shared by the whole process (the judge
+    uses it), so the executor gets its own.
+    """
+    from cursor_sdk import Client
+    from cursor_sdk._vendor import resolve_bridge_path
+
+    bridge = Path(os.path.realpath(resolve_bridge_path()))
+    ro = [bridge.parent.parent, *cfg.extra_dirs]  # the bridge's bundle (launcher, node, dist/)
+    sources = set(cfg.setting_sources or ())
+    if sources & {"user", "all"}:
+        ro += [Path("~/.cursor").expanduser() / name for name in _USER_SETTING_PATHS]
+    sb = cfg.sandbox.extended(ro=ro)
+    # The bridge hands its auth token to the SDK through a file in TMPDIR, so
+    # TMPDIR must be the same directory on both sides.
+    argv = sb.argv(chdir=cfg.cwd, env={"TMPDIR": str(sb.tmpdir)})
+    return Client.launch_bridge(command=[*argv, "--", str(bridge)], workspace=str(cfg.cwd))
 
 
 class _CursorSession(Session):
-    def __init__(self, agent: Any, cfg: SessionConfig) -> None:
+    def __init__(self, agent: Any, cfg: SessionConfig, client: Any = None) -> None:
         self._agent = agent
+        self._client = client  # owned bridge (sandboxed executor), else None
         self._cfg = cfg
         self._transcript = TranscriptWriter(cfg.transcript_path)
         self._conversations: list[Any] = []
@@ -220,6 +254,11 @@ class _CursorSession(Session):
             self._agent.close()
         except Exception:  # noqa: BLE001
             pass
+        if self._client is not None:
+            try:
+                self._client.close()  # stops the sandboxed bridge
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _wait_with_timeout(run: Any, timeout_s: float) -> Any:

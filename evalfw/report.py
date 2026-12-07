@@ -227,6 +227,8 @@ def render_markdown(r: dict[str, Any]) -> str:
         f"| Run ID | `{r['run_id']}` |",
         f"| Executor | {cfg['harness']} / `{cfg['model']}` |",
         f"| Judge | {cfg['judge_harness']} / `{cfg['judge_model']}` |",
+        f"| Executor isolation | {_isolation(r.get('isolation') or {})} |",
+        *([f"| Leak scan | {_leak_summary(r['leak_scan'])} |"] if r.get("leak_scan") else []),
         f"| Executor status | **{ex['status']}**" + (f": {_cell(ex['error'], 300)}" if ex.get("error") else "") + " |",
         f"| Executor duration | {ex['duration_s']:.0f}s" + (f" (asked {ex['started_at']})" if answer_mode and ex.get("started_at") else "") + " |",
         f"| Executor tokens | {_fmt_tokens(ex.get('usage', {}))} |",
@@ -237,6 +239,7 @@ def render_markdown(r: dict[str, Any]) -> str:
         *([f"| Prism Central | `{cfg['pc_host']}` |"] if cfg.get("pc_host") else []),
         f"| {'Agent under test' if answer_mode else 'Workspace'} | `{r['workspace'].get('source_root', '')}` @ `{r['workspace'].get('source_head', '')[:12]}`"
         + (" + uncommitted changes" if r["workspace"].get("carried_tracked_changes") or r["workspace"].get("carried_untracked_files") else "")
+        + _history(r["workspace"])
         + " |",
         "",
     ]
@@ -302,6 +305,8 @@ def render_markdown(r: dict[str, Any]) -> str:
                     L += ["  ```", *[f"  {ln}" for ln in truncate(c["output_excerpt"], 800).splitlines()], "  ```"]
             L += [""]
 
+    L += _leak_section(r.get("leak_scan") or {})
+
     side = judge.get("side_effects") or {}
     if side.get("modified"):
         L += [
@@ -347,6 +352,56 @@ def _agent_metrics(ex: dict[str, Any]) -> list[str]:
         ("Run config changes", "; ".join(m.get("changes") or []) or "none"),
     ]
     return ["## Agent metrics", "", "| | |", "|---|---|", *[f"| {k} | {_cell(str(v), 300)} |" for k, v in rows], ""]
+
+
+def _isolation(iso: dict[str, Any]) -> str:
+    mode = iso.get("mode", "none")
+    if mode == "bwrap":
+        return f"bwrap ({len(iso.get('read_write', []))} read-write, {len(iso.get('read_only', []))} read-only paths)"
+    if mode == "not_needed":
+        return f"not needed: {iso.get('reason', '')}"
+    return "**none**: the executor could read run outputs and task directories"
+
+
+_LEAK_KINDS = {
+    "hidden_path": "Hidden location",
+    "task_file": "Hidden task file",
+    "git_history": "Git history beyond HEAD",
+    "network": "Network fetch",
+    "content": "Hidden text seen",
+}
+
+
+def _history(ws: dict[str, Any]) -> str:
+    depth = ws.get("history_depth")
+    if ws.get("method") != "clone" or depth is None:
+        return ""
+    return " (clone with full history)" if depth == "full" else f" (clone with {depth} commits of history)"
+
+
+def _leak_summary(scan: dict[str, Any]) -> str:
+    status = scan.get("status")
+    if status == "clean":
+        return f"clean ({scan.get('commands_scanned', 0)} commands, {scan.get('hidden_lines_checked', 0)} hidden lines checked)"
+    if status == "signals":
+        return f"**{len(scan['findings'])} signal(s)**: see Leak scan below"
+    if status == "skipped":
+        return f"skipped: {scan.get('reason', '')}"
+    return f"failed: {_cell(scan.get('error', ''), 200)}"
+
+
+def _leak_section(scan: dict[str, Any]) -> list[str]:
+    findings = scan.get("findings") or []
+    if not findings:
+        return []
+    L = ["## ⚠️ Leak scan", "",
+         "The executor's transcript shows signs that it looked for, or saw, material it should not have. "
+         "These are pattern matches for a human to review; the score is unchanged.", "",
+         "| Signal | What | Count | First seen | Excerpt |", "|---|---|---:|---|---|"]
+    for f in findings:
+        L.append(f"| {_LEAK_KINDS.get(f['kind'], f['kind'])} | {_cell(f['detail'], 160)} | {f.get('count', 1)} | "
+                 f"{_cell(f['where'], 80)} | `{_cell(f['excerpt'], 200).replace('`', chr(39))}` |")
+    return L + [""]
 
 
 def _cmd(command: str, worktree: str | None) -> str:

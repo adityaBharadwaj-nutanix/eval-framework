@@ -1,7 +1,7 @@
 # evalfw
 
-Evaluate an agent harness/model on a task. The harness executes the task in an isolated git
-worktree, then deterministic checks and an independent judge agent (Cursor, `claude-opus-5-5` by
+Evaluate an agent harness/model on a task. The harness executes the task in a sandbox, on a fresh
+clone of your repo, then deterministic checks and an independent judge agent (Cursor, `claude-opus-5-5` by
 default) grade the result against a frozen per-task rubric, and evalfw scores it out of 100 with
 per-criterion evidence.
 
@@ -69,11 +69,14 @@ evalfw models                             # list model ids and parameters
 | `--judge-model`, `--judge-param k=v` | `claude-opus-5-5` | Judge model |
 | `--workspace/-w` | cwd | Git repo (or subdirectory) to run in. Must be a git repo with at least one commit |
 | `--clean` | off | Start from HEAD only; by default uncommitted + untracked changes are carried over |
+| `--git-history` | `100` | Commits of HEAD's history in the executor's clone (`N` or `full`); other branches, tags and stashes are never copied |
 | `--user-weight` | `0.7` | Free mode: share of the score from your expected outcomes; the rest is judge-derived |
 | `--pass-threshold` | rubric's, else `70` | Score needed for PASS |
 | `--timeout`, `--judge-timeout` | `30`, `20` minutes | Per-agent time limits |
 | `--out` | `~/.evalfw/runs` | Where run directories are written |
-| `--keep-workspace` | off | Keep the git worktree after the run |
+| `--keep-workspace` | off | Keep the workspace clone after the run |
+| `--isolation` | `bwrap` | Executor sandbox (see *Executor isolation*); `none` lets the executor read rubrics and hidden tests |
+| `--sandbox-rw PATH`, `--sandbox-ro PATH` | none | Extra paths the sandboxed executor may write / read, repeatable |
 | `--pc-host` | `$PC_HOST` | niva-agent only: the Prism Central to evaluate against (`HOST` or `HOST:PORT`) |
 | `--setting-sources` | none | Cursor only: load ambient Cursor rules/skills (`project,user,...`); off for reproducibility |
 | `--no-preamble` | off | Send the prompt verbatim (default prepends a short "work non-interactively" note) |
@@ -89,7 +92,7 @@ my-task/
   rubric.json        required  frozen rubric; checks + judge grade against it
   expected.md        optional  notes for the judge (never shown to the executor)
   verify/            optional  hidden verification files, copied in only after the executor finishes,
-                               available to checks as $EVALFW_VERIFY_DIR (outside the worktree)
+                               available to checks as $EVALFW_VERIFY_DIR (outside the workspace clone)
   reference.patch    optional  known-good solution, paths relative to the workspace directory
 ```
 
@@ -142,7 +145,7 @@ read them. `examples/fizzbuzz/` is a complete example.
 ### Building a task
 
 1. **Draft** (optional): `evalfw task draft -p prompt.md [-e notes.md] [-r fix.patch] -o ~/tasks/my-task`
-   asks an LLM (read-only, in a throwaway worktree) for a rubric and writes `DRAFT_NOTES.md` with
+   asks an LLM (read-only, in a throwaway clone) for a rubric and writes `DRAFT_NOTES.md` with
    prompt problems and hidden tests to write. The rubric is marked `"draft": true`, and `evalfw run`
    refuses it until you review it and remove the flag.
 2. **Review**: every requirement should trace back to the prompt. Two reviewers should agree on each
@@ -162,14 +165,19 @@ read them. `examples/fizzbuzz/` is a complete example.
 
 ## How a run works
 
-1. **Workspace**: `git worktree add --detach` at your HEAD inside the run dir, carry over local changes
-   (unless `--clean`), and record a *baseline* commit. Your working tree is never touched.
-2. **Execute**: the harness gets only the task prompt. Its transcript, tool calls, token usage and final
-   message are recorded. The expected outcomes are written to the run dir only after this step.
+1. **Workspace**: a fresh clone of your HEAD in a new random directory under
+   `~/.cache/evalfw/worktrees/` (`$EVALFW_WORKTREE_ROOT`), away from run outputs. The clone holds only
+   HEAD and its history (the last 100 commits by default, `--git-history`): no other branches, tags,
+   stashes, reflogs or remotes, so `git log --all` cannot show the executor a later fix. Local changes
+   are carried over (unless `--clean`) and a *baseline* commit is recorded. Your repo is only read.
+2. **Execute**: the harness gets only the task prompt and runs in the sandbox (see *Executor
+   isolation*). Its transcript, tool calls, token usage and final message are recorded. The expected
+   outcomes and rubric are written to the run dir only after this step.
 3. **Evidence**: everything the executor changed is committed as a *result* commit; the patch,
-   diffstat and executed commands are saved.
+   diffstat and executed commands are saved. The executor's transcript is scanned for leaks (see
+   *Leak scan*).
 4. **Checks** (task mode): the hidden `verify/` files are copied into the run directory and the
-   rubric's checks run. Anything they leave in the worktree is reset, so the judge sees the
+   rubric's checks run. Anything they leave in the workspace is reset, so the judge sees the
    executor's result.
 5. **Judge**: a fresh agent with edit/delete tools disabled reviews the task, the diff, the
    executor's claims and the check results, and may run builds/tests. It is not told which harness or
@@ -181,8 +189,56 @@ read them. `examples/fizzbuzz/` is a complete example.
 6. **Score** (computed by evalfw, not the judge): task mode as described under *The rubric*. Free
    mode: `group = Σ(weight·score)/Σweight` over verifiable criteria,
    `final = user_weight·U + (1-user_weight)·J`; with no user expectations the judge group is 100%.
-7. **Report**: `report.md` (human) and `report.json` (machine) in the run dir, then the worktree is
+7. **Report**: `report.md` (human) and `report.json` (machine) in the run dir, then the clone is
    removed.
+
+## Executor isolation
+
+By default (`--isolation bwrap`) the executor runs inside a [bubblewrap](https://github.com/containers/bubblewrap)
+sandbox, so it cannot find the answers by looking around the disk. Inside, it sees:
+
+- the host filesystem **read-only**, with an **empty `$HOME`**, a private `/tmp` and its own process list;
+- read-write: its clone of the workspace, build caches that exist
+  (`~/.m2`, `~/.gradle`, `~/.npm`, `~/.cache/pip`, `~/.cache/go-build`, `~/go/pkg`), and the harness's
+  state directory;
+- read-only: `~/.gitconfig`, `~/.config/git`, `~/.local/lib`, the install root of every `PATH` entry under
+  `$HOME` (e.g. `~/.local/apache-maven-3.9.12`), and the harness's install and config;
+- anything you add with `--sandbox-rw` / `--sandbox-ro` or `$EVALFW_SANDBOX_RW` / `$EVALFW_SANDBOX_RO`
+  (`:`-separated; they can go in `~/.config/evalfw/env`).
+
+Not visible: run outputs (`--out`, including earlier runs' rubrics, `verify/` and patches), task
+directories, `expected.md`, your source repo, other runs' clones, and the rest of `$HOME`, including `~/.cursor` (its
+`sdk-agent-store` holds earlier judge conversations, which quote the rubric) and `~/.ssh`. A bind that
+would re-expose one of these (e.g. a `PATH` entry whose parent holds a task directory) is dropped
+with a warning. `report.json` records the sandbox under `isolation`.
+
+How each harness is wrapped:
+- **cursor**: the executor gets its own `cursor-sdk-bridge` process launched under bwrap (the bridge
+  runs the agent's tools). The judge keeps the normal, unsandboxed bridge.
+- **opencode**: `nutanix-harness` runs outside with its credentials; `OPENCODE_REAL_BIN` points it at a
+  wrapper that starts the real `opencode` binary in the sandbox.
+- **niva-agent** and **replay** need no sandbox (no shell or file tools).
+
+Requirements: `bwrap` on `PATH` and unprivileged user namespaces. If a tool fails inside the sandbox
+because it needs something under `$HOME`, add it with `--sandbox-ro`/`--sandbox-rw`.
+
+## Leak scan
+
+After the executor finishes, evalfw reads its transcript (tool calls with their results, messages,
+`conversation.json`) and its commands for signs that it looked for, or saw, what it should not have:
+
+| Signal | What triggers it |
+|---|---|
+| Hidden location | A path to run outputs, the task directory, `expected.md`, the source repo, another run's clone, `~/.cursor/sdk-agent-store` or `opencode.db` (also as `~/...` or `$HOME/...`) |
+| Hidden task file | `rubric.json`, `reference.patch` or a `verify/` file by name, unless the repo has a file with that name |
+| Git history beyond HEAD | `git log/rev-list/show --all` (or `--reflog`, `--branches`, ...), `git reflog`, `git fsck`, `git cat-file --batch-all-objects` |
+| Network fetch | `git fetch/pull/clone/ls-remote`, `curl`/`wget` to a non-local host, `gh` |
+| Hidden text seen | Lines of the rubric (criteria, check commands), `expected.md` or `verify/` files that appear verbatim (whitespace-insensitive). Lines shorter than 32 characters, import-like lines, and lines that are also in the prompt or in the repo are ignored; a `verify/` file needs 2 matching lines |
+
+Signals are warnings plus a *Leak scan* section in `report.md`; the full result is in
+`evidence/leak_scan.json` and `report.json` under `leak_scan`. They are leads for a human, not
+proof, and never change the score. The scan runs with `--isolation none` too, and is skipped for
+harnesses without shell or file tools (niva-agent, replay).
 
 ## Run directory
 
@@ -191,7 +247,7 @@ read them. `examples/fizzbuzz/` is a complete example.
   report.md, report.json, run.json
   inputs/      prompt.md, expected.md, rubric.json (resolved, as graded)
   executor/    sent_prompt.md, transcript.jsonl, conversation.json, result.json, final_message.md
-  evidence/    changes.patch, diffstat.txt, commands.json, [judge_side_effects.patch]
+  evidence/    changes.patch, diffstat.txt, commands.json, leak_scan.json, [judge_side_effects.patch]
   verify/      hidden verification files (task mode; copied after the executor finished)
   checks/      results.json, <leaf-id>.log
   judge/       prompt.md, transcript.jsonl, conversation.json, raw_output.md, turns.json, verdict.json
@@ -261,7 +317,9 @@ comparing models or skills.
 evalfw/
   cli.py              argument parsing, `run` / `models`
   runner.py           pipeline orchestration and report assembly
-  workspace.py        git worktree isolation, change capture, judge tamper check, patch apply/restore
+  workspace.py        per-run clone (HEAD history only), change capture, judge tamper check, patch apply/restore
+  sandbox.py          bwrap sandbox for the executor (what it can see), wrapper scripts
+  leakscan.py         transcript scan for signs the executor looked for or saw hidden material
   task.py             task directory loading
   rubric.py           rubric schema, validation, house standards, tree scoring
   checks.py           deterministic checks (commands, unchanged files)
@@ -284,15 +342,24 @@ evalfw/
 
 Implement `Harness.open_session()` returning a `Session` whose `send(prompt, timeout_s)` runs one turn
 in `cfg.cwd` and returns a `TurnResult` (status, final text, usage, normalized `ToolCall`s). Register
-it in `evalfw/harness/__init__.py`. The judge always runs on Cursor. Set `output_kind = "answer"` for an
+it in `evalfw/harness/__init__.py`. If the agent can run shell commands or read files, set
+`sandbox_support = SANDBOX_BWRAP` and start the agent's process inside `cfg.sandbox` (`argv()` or
+`write_wrapper()`); otherwise set `SANDBOX_NOT_NEEDED`. The judge always runs on Cursor. Set `output_kind = "answer"` for an
 agent whose result is its answer rather than a change to the workspace.
 
 ## Caveats
 
-- **Hidden files are hidden only by location.** The executor runs with your permissions and could
-  read a task directory if it went looking; keep task directories out of the evaluated repo.
-- **Isolation is file-level only.** The executor runs with your user's permissions; shell commands can
-  reach anything outside the worktree (home dir, network). Don't evaluate untrusted prompts.
-- Git-ignored files (`node_modules`, `.venv`, build output) are not in the worktree; the judge is told
+- **The sandbox hides files, nothing more.** The network stays open (the model API needs it), so an
+  executor could fetch an upstream fix (the leak scan flags `git fetch`, `curl`, `gh`); the kernel is
+  shared. It keeps a curious agent away from the answers; it is not a boundary against
+  hostile code, so don't evaluate untrusted prompts. With `--isolation none` the executor can read
+  everything you can, including task directories and run outputs.
+- Keep task directories out of the evaluated repo: files committed there are in the clone, sandbox
+  or not. Likewise, the clone holds HEAD's history: if HEAD's ancestry contains the answer (a task
+  that re-does a reverted change), the executor can find it.
+- OpenCode's state directory (its session database, including earlier executor sessions) is bound
+  read-write because OpenCode needs it.
+- Git-ignored files (`node_modules`, `.venv`, build output) are not in the clone; the judge is told
   to treat missing dependencies as an environment issue. Submodules are not initialized.
-- Each run creates a few unreachable commits in your repo's object store; `git gc` cleans them up.
+- The clone is shallow by default; tools that need older history get it with `--git-history full`
+  (slow for large repos: minutes and gigabytes per run).
