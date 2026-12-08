@@ -227,8 +227,10 @@ read them. `examples/fizzbuzz/` is a complete example.
 6. **Score** (computed by evalfw, not the judge): task mode as described under *The rubric*. Free
    mode: `group = Σ(weight·score)/Σweight` over verifiable criteria,
    `final = user_weight·U + (1-user_weight)·J`; with no user expectations the judge group is 100%.
-7. **Report**: `report.md` (human) and `report.json` (machine) in the run dir, then the clone is
-   removed.
+7. **Report**: `report.md` and `report.html` (human) and `report.json` (machine) in the run dir,
+   then the clone is removed. `report.html` is one self-contained page (no external assets, light
+   and dark themes, prints cleanly). To build it for an older run, use
+   `python -m evalfw.report_html <run-dir>...`.
 
 ## Executor isolation
 
@@ -282,7 +284,7 @@ harnesses without shell or file tools (niva-agent, replay).
 
 ```
 ~/.evalfw/runs/<timestamp>-<task-slug>/
-  report.md, report.json, run.json
+  report.md, report.html, report.json, run.json
   inputs/      prompt.md, expected.md, rubric.json (resolved, as graded)
   executor/    sent_prompt.md, transcript.jsonl, conversation.json, result.json, final_message.md
   evidence/    changes.patch, diffstat.txt, commands.json, leak_scan.json, [judge_side_effects.patch]
