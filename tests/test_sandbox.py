@@ -89,6 +89,44 @@ def test_real_bwrap_hides_everything_not_bound(tmp_path: Path):
     assert cp.stdout.strip() == "probe:arg one", cp.stderr
 
 
+def test_env_allowlist_rules():
+    keep = sb.check_env_names([*sb.DEFAULT_ENV, "OPENCODE_*", "OPENCODE_AUTH_FILE", "CURSOR_SDK_*"])
+    assert sb.env_allowed("PATH", keep) and sb.env_allowed("LC_ALL", keep) and sb.env_allowed("OPENCODE_DATA_DIR", keep)
+    assert sb.env_allowed("OPENCODE_AUTH_FILE", keep)  # credential-like, but named exactly
+    for name in ("GIT_TOKEN", "SSHPASS", "PC_PASSWORD", "OPENCODE_SERVER_PASSWORD", "CURSOR_SDK_TOOL_CALLBACK_TOKEN",
+                 "CURSOR_API_KEY", "JIRA_TOKEN", "OAUTH_CLIENT_SECRET", "AWS_SECRET_ACCESS_KEY", "LC_SESSION_x"):
+        assert not sb.env_allowed(name, keep), name
+    with pytest.raises(sb.SandboxError):
+        sb.check_env_names(["OK", "BAD-NAME"])
+
+
+def test_real_wrapper_filters_the_environment(tmp_path: Path, monkeypatch):
+    bwrap = _bwrap_or_skip()
+    home = tmp_path / "home"
+    repo = home / "wt/repo"
+    repo.mkdir(parents=True)
+    box = sb.Sandbox.build(scratch=home / "wt/sandbox", rw=[repo], home=home, bwrap=bwrap,
+                           env=["OPENCODE_*", "OPENCODE_AUTH_FILE", "MY_EXTRA"])
+    planted = {"GIT_TOKEN": "t0k", "SSHPASS": "pw", "OPENCODE_SERVER_PASSWORD": "pw2", "OPENCODE_DATA_DIR": "/d",
+               "OPENCODE_AUTH_FILE": "/d/auth.json", "MY_EXTRA": "x y", "LC_ALL": "C", "UNLISTED": "u",
+               "SHELLOPTS": "braceexpand"}
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), **planted}
+    wrapper = box.write_wrapper("probe", ["env"], chdir=repo)
+    assert "t0k" not in wrapper.read_text()  # values never baked into the script or argv
+    cp = subprocess.run([str(wrapper)], capture_output=True, text=True, timeout=60, env=env)
+    assert cp.returncode == 0, cp.stderr
+    seen = dict(line.split("=", 1) for line in cp.stdout.splitlines() if "=" in line)
+    assert {k: seen.get(k) for k in ("OPENCODE_DATA_DIR", "OPENCODE_AUTH_FILE", "MY_EXTRA", "LC_ALL", "PATH")} == {
+        "OPENCODE_DATA_DIR": "/d", "OPENCODE_AUTH_FILE": "/d/auth.json", "MY_EXTRA": "x y", "LC_ALL": "C",
+        "PATH": "/usr/bin:/bin"}
+    for name in ("GIT_TOKEN", "SSHPASS", "OPENCODE_SERVER_PASSWORD", "UNLISTED"):
+        assert name not in seen, name
+    assert not [k for k in seen if k.startswith("__evalfw")]
+    # the shell filter and env_allowed agree
+    # SHELLOPTS is read-only in bash and survives; it holds shell options, not secrets
+    assert {k for k in planted if k in seen} - {"SHELLOPTS"} == {k for k in planted if sb.env_allowed(k, box.env)}
+
+
 def _repo(tmp_path: Path) -> Path:
     r = tmp_path / "myrepo"
     r.mkdir()

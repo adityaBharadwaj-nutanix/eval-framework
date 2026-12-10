@@ -13,9 +13,18 @@ other runs' clones, and
 earlier agents' state (``~/.cursor/sdk-agent-store`` holds earlier *judge*
 conversations, which quote the rubric).
 
+The environment is filtered too: only allowlisted variables (``DEFAULT_ENV``,
+the harness's own, and ``--sandbox-env`` / ``$EVALFW_SANDBOX_ENV``) reach the
+agent, so tokens and passwords in your shell (``GIT_TOKEN``, ``SSHPASS``, ...)
+do not. A name that looks secret (``SECRET_NAME``) passes only when it is
+listed exactly, never through a pattern such as ``OPENCODE_*``. The filter
+runs in the wrapper script before bwrap starts, so values never appear on a
+command line.
+
 Not covered:
 - the network stays open (the agent needs its model API), so an agent could
-  still fetch an upstream fix (``evalfw.leakscan`` flags such commands);
+  still fetch a fix from a source that needs no login (``evalfw.leakscan``
+  flags such commands);
 - the kernel is shared. This keeps a curious agent away from the answers; it
   is not a boundary against hostile code.
 """
@@ -23,6 +32,7 @@ Not covered:
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -40,6 +50,47 @@ RO_ENV = "EVALFW_SANDBOX_RO"
 DEFAULT_RO = ("~/.gitconfig", "~/.config/git", "~/.local/lib")
 # ...and build caches, which tools write to.
 DEFAULT_RW = ("~/.m2", "~/.gradle", "~/.npm", "~/.cache/pip", "~/.cache/go-build", "~/go/pkg")
+
+ENV_ENV = "EVALFW_SANDBOX_ENV"
+# Variables the executor keeps: names, or patterns with ``*``. Everything else is unset.
+DEFAULT_ENV = (
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TZ", "LANG", "LANGUAGE", "LC_*", "COLUMNS", "LINES",
+    "TMPDIR", "TMP", "TEMP", "XDG_*", "HOSTNAME",
+    "http_proxy", "https_proxy", "no_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "JAVA_HOME", "JDK_HOME", "MAVEN_HOME", "M2_HOME", "MAVEN_OPTS", "GRADLE_HOME", "GRADLE_USER_HOME",
+    "GOPATH", "GOROOT", "GOPROXY", "GOFLAGS", "GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOSUMDB", "GOCACHE",
+    "GOMODCACHE", "CARGO_HOME", "RUSTUP_HOME", "NVM_DIR", "NODE_PATH", "PYENV_ROOT",
+)
+# Names matched by a pattern are dropped when they look like credentials.
+SECRET_NAME = re.compile(r"PASS|TOKEN|SECRET|KEY|CRED|AUTH|COOKIE|SESSION", re.I)
+_ENV_ENTRY = re.compile(r"^[A-Za-z_*][A-Za-z0-9_*]*$")
+
+
+def env_from_env(name: str = ENV_ENV) -> list[str]:
+    return [e for e in re.split(r"[\s,:]+", os.environ.get(name, "")) if e]
+
+
+def check_env_names(names: Iterable[str]) -> tuple[str, ...]:
+    out = tuple(dict.fromkeys(n.strip() for n in names if n.strip()))
+    bad = [n for n in out if not _ENV_ENTRY.match(n)]
+    if bad:
+        raise SandboxError(f"invalid environment variable name(s) for the sandbox: {', '.join(bad)}")
+    return out
+
+
+def env_allowed(name: str, keep: Iterable[str]) -> bool:
+    """Would the sandbox pass ``name`` through? (Mirrors the wrapper's shell filter.)"""
+    keep = tuple(keep)
+    if name in keep:
+        return True
+    return not SECRET_NAME.search(name) and any(re.fullmatch(_glob_re(k), name) for k in keep if "*" in k)
+
+
+def _glob_re(pattern: str) -> str:
+    return ".*".join(re.escape(part) for part in pattern.split("*"))
+
 
 # A failed bwrap reports this on stderr; checked so callers can tell "bwrap
 # broke" from "the command inside failed".
@@ -114,6 +165,7 @@ class Sandbox:
     home: Path = field(default_factory=lambda: _real("~"))
     bwrap: str = "bwrap"
     skipped: tuple[str, ...] = ()  # bind candidates dropped because they would expose a hidden path
+    env: tuple[str, ...] = DEFAULT_ENV  # variables passed through (names or * patterns)
 
     @classmethod
     def build(
@@ -125,6 +177,7 @@ class Sandbox:
         hide: Iterable[Path] = (),
         home: Path | None = None,
         bwrap: str = "bwrap",
+        env: Iterable[str] = (),
     ) -> "Sandbox":
         """Resolve paths, drop missing ones, and refuse binds that would re-expose a hidden path."""
         home = _real(home or "~")
@@ -144,17 +197,19 @@ class Sandbox:
                 out.append(p)
             return tuple(out)
 
-        sb = cls(scratch=_real(scratch), rw=keep(rw), ro=keep(ro), hide=hidden, home=home, bwrap=bwrap)
+        sb = cls(scratch=_real(scratch), rw=keep(rw), ro=keep(ro), hide=hidden, home=home, bwrap=bwrap,
+                 env=check_env_names((*DEFAULT_ENV, *env)))
         return replace(sb, skipped=tuple(skipped))
 
-    def extended(self, *, rw: Iterable[Path] = (), ro: Iterable[Path] = ()) -> "Sandbox":
-        """Add harness-specific paths (same leak checks as ``build``)."""
+    def extended(self, *, rw: Iterable[Path] = (), ro: Iterable[Path] = (), env: Iterable[str] = ()) -> "Sandbox":
+        """Add harness-specific paths (same leak checks as ``build``) and environment variables."""
         more = Sandbox.build(scratch=self.scratch, rw=rw, ro=ro, hide=self.hide, home=self.home, bwrap=self.bwrap)
         return replace(
             self,
             rw=tuple(dict.fromkeys(self.rw + more.rw)),
             ro=tuple(dict.fromkeys(self.ro + more.ro)),
             skipped=self.skipped + more.skipped,
+            env=check_env_names((*self.env, *env)),
         )
 
     @property
@@ -186,11 +241,33 @@ class Sandbox:
 
     def write_wrapper(self, name: str, target: list[str], *, chdir: Path | None = None,
                       env: dict[str, str] | None = None) -> Path:
-        """An executable script that runs ``target "$@"`` inside the sandbox."""
+        """An executable script that runs ``target "$@"`` inside the sandbox (``target`` may be empty).
+
+        ``env`` values are set with ``--setenv`` (visible in ``ps``): pass paths, never secrets.
+        The script first unsets every variable the allowlist does not keep.
+        """
         self.scratch.mkdir(parents=True, exist_ok=True)
         path = self.scratch / name
+        exact = [k for k in self.env if "*" not in k]
+        globs = [_glob_re(k) for k in self.env if "*" in k]  # names are [A-Za-z0-9_]: valid ERE as is
         cmd = " ".join(shlex.quote(x) for x in [*self.argv(chdir=chdir, env=env), "--", *target])
-        path.write_text(f"#!/bin/sh\nexec {cmd} \"$@\"\n", encoding="utf-8")
+        path.write_text(
+            "#!/bin/bash\n"
+            "# evalfw sandbox: drop every environment variable not on the allowlist, then enter bwrap.\n"
+            f"__evalfw_exact={shlex.quote('^(' + '|'.join(exact) + ')$')}\n"
+            f"__evalfw_glob={shlex.quote('^(' + '|'.join(globs) + ')$' if globs else '^$')}\n"
+            f"__evalfw_secret={shlex.quote(SECRET_NAME.pattern)}\n"
+            "for __evalfw_n in $(compgen -e); do\n"
+            "  [[ $__evalfw_n =~ $__evalfw_exact ]] && continue\n"
+            "  if [[ $__evalfw_n =~ $__evalfw_glob ]]; then\n"
+            "    shopt -s nocasematch; [[ $__evalfw_n =~ $__evalfw_secret ]]; __evalfw_s=$?; shopt -u nocasematch\n"
+            "    (( __evalfw_s != 0 )) && continue\n"
+            "  fi\n"
+            "  unset \"$__evalfw_n\" 2>/dev/null\n"
+            "done\n"
+            f"exec {cmd} \"$@\"\n",
+            encoding="utf-8",
+        )
         path.chmod(0o755)
         return path
 
@@ -201,4 +278,5 @@ class Sandbox:
             "read_only": [str(p) for p in self.ro],
             "hidden": [str(p) for p in self.hide],
             "skipped_binds": list(self.skipped),
+            "environment_kept": list(self.env),
         }

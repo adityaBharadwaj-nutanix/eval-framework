@@ -147,6 +147,9 @@ class CursorHarness(Harness):
         return _CursorSession(agent, cfg, client)
 
 
+_BRIDGE_ENV = ("CURSOR_SDK_*",)
+
+
 def _sandboxed_client(cfg: SessionConfig) -> Any:
     """A Cursor client whose bridge (and so every tool the agent runs) is inside ``cfg.sandbox``.
 
@@ -161,11 +164,12 @@ def _sandboxed_client(cfg: SessionConfig) -> Any:
     sources = set(cfg.setting_sources or ())
     if sources & {"user", "all"}:
         ro += [Path("~/.cursor").expanduser() / name for name in _USER_SETTING_PATHS]
-    sb = cfg.sandbox.extended(ro=ro)
+    # The SDK sends the API key with each request; the bridge needs only its own CURSOR_SDK_* settings.
+    sb = cfg.sandbox.extended(ro=ro, env=_BRIDGE_ENV)
     # The bridge hands its auth token to the SDK through a file in TMPDIR, so
     # TMPDIR must be the same directory on both sides.
-    argv = sb.argv(chdir=cfg.cwd, env={"TMPDIR": str(sb.tmpdir)})
-    return Client.launch_bridge(command=[*argv, "--", str(bridge)], workspace=str(cfg.cwd))
+    wrapper = sb.write_wrapper("cursor-sdk-bridge", [str(bridge)], chdir=cfg.cwd, env={"TMPDIR": str(sb.tmpdir)})
+    return Client.launch_bridge(command=[str(wrapper)], workspace=str(cfg.cwd))
 
 
 class _CursorSession(Session):

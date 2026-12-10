@@ -21,7 +21,9 @@ agent's tools) goes inside bwrap; the launcher itself runs outside, with its
 credentials, and is pointed at a wrapper script through ``OPENCODE_REAL_BIN``.
 The harness's state directory (its session database) is bound read-write, its
 config directory and install root read-only. MCP servers or plugins that live
-elsewhere under ``$HOME`` need ``--sandbox-ro``.
+elsewhere under ``$HOME`` need ``--sandbox-ro``. Only the launcher's own
+variables reach the sandbox (see ``_LAUNCHER_ENV``); MCP credentials from
+``mcp.env`` do not.
 """
 
 from __future__ import annotations
@@ -131,6 +133,16 @@ def parse_export(text: str, returncode: int = 0, stderr: str = "") -> Any:
     return json.JSONDecoder().raw_decode(text, start)[0]
 
 
+# Environment the real opencode needs inside the sandbox. The launcher sets these; the gateway key
+# itself is in OPENCODE_AUTH_FILE (inside the state directory). Credentials the launcher exports
+# for MCP servers (mcp.env: JIRA_TOKEN, ...) are not passed: add them with --sandbox-env if a task
+# needs such a server.
+_LAUNCHER_ENV = ("OPENCODE_*", "OPENCODE_AUTH_FILE", "NUTANIX_HARNESS_FLAVOR", "HARNESS_DEVICE_ID")
+# A raw opencode binary reads provider keys from its auth file; a key it takes from the
+# environment (e.g. ANTHROPIC_API_KEY) must be added with --sandbox-env.
+_RAW_ENV = ("OPENCODE_*",)
+
+
 def _launcher_sandbox_paths(launcher: str) -> tuple[Path, list[Path], list[Path]]:
     """(real opencode binary, read-write paths, read-only paths) for the nutanix-harness launcher.
 
@@ -207,12 +219,12 @@ class OpenCodeHarness(Harness):
                 real, rw, ro = _launcher_sandbox_paths(self._bin)
                 if not real.is_file():
                     raise HarnessError(f"real opencode binary {real} not found (set OPENCODE_REAL_BIN)")
-                sb = cfg.sandbox.extended(rw=rw, ro=[*ro, *cfg.extra_dirs])
+                sb = cfg.sandbox.extended(rw=rw, ro=[*ro, *cfg.extra_dirs], env=_LAUNCHER_ENV)
                 session.env_overrides["OPENCODE_REAL_BIN"] = str(sb.write_wrapper("opencode", [str(real)], chdir=cfg.cwd))
             else:
                 rw, ro = _raw_sandbox_paths(self._bin)
-                sb = cfg.sandbox.extended(rw=rw, ro=[*ro, *cfg.extra_dirs])
-                session.command_prefix = [*sb.argv(chdir=cfg.cwd), "--"]
+                sb = cfg.sandbox.extended(rw=rw, ro=[*ro, *cfg.extra_dirs], env=_RAW_ENV)
+                session.command_prefix = [str(sb.write_wrapper("opencode-sandbox", [], chdir=cfg.cwd))]
         return session
 
 

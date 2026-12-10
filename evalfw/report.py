@@ -361,7 +361,8 @@ def _agent_metrics(ex: dict[str, Any]) -> list[str]:
 def _isolation(iso: dict[str, Any]) -> str:
     mode = iso.get("mode", "none")
     if mode == "bwrap":
-        return f"bwrap ({len(iso.get('read_write', []))} read-write, {len(iso.get('read_only', []))} read-only paths)"
+        return (f"bwrap ({len(iso.get('read_write', []))} read-write, {len(iso.get('read_only', []))} read-only paths; "
+                "environment filtered)")
     if mode == "not_needed":
         return f"not needed: {iso.get('reason', '')}"
     return "**none**: the executor could read run outputs and task directories"

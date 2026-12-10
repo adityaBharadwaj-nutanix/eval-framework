@@ -18,7 +18,7 @@ from pathlib import Path
 
 from evalfw.harness import available, get_harness
 from evalfw.harness.base import HarnessError, ModelSpec
-from evalfw.sandbox import DEFAULT_ISOLATION, ISOLATION_MODES, RO_ENV, RW_ENV
+from evalfw.sandbox import DEFAULT_ISOLATION, ENV_ENV, ISOLATION_MODES, RO_ENV, RW_ENV
 from evalfw.workspace import DEFAULT_HISTORY_DEPTH
 from evalfw.scoring import DEFAULT_PASS_THRESHOLD, DEFAULT_USER_WEIGHT, normalize_user_weight
 
@@ -101,6 +101,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help=f"extra path the sandboxed executor may write, repeatable (also ${RW_ENV}, {os.pathsep}-separated)")
     r.add_argument("--sandbox-ro", action="append", type=Path, default=[], metavar="PATH",
                    help=f"extra path the sandboxed executor may read, repeatable (also ${RO_ENV})")
+    r.add_argument("--sandbox-env", action="append", default=[], metavar="NAME",
+                   help="environment variable the sandboxed executor keeps, repeatable; a name or a pattern with * "
+                        f"(also ${ENV_ENV}, comma-separated). Everything else, including tokens and passwords, is "
+                        "removed; credential-like names pass only when named exactly")
     r.add_argument("--setting-sources", default=None, help="cursor only: load ambient Cursor settings, comma-separated: project,user,team,mdm,plugins,all (default: none). OpenCode always loads its own config")
     r.add_argument("--no-preamble", action="store_true", help="send the task prompt verbatim (no 'non-interactive' preamble)")
     r.add_argument("--skip-model-check", action="store_true", help="do not validate model ids against the harness model list")
@@ -216,6 +220,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         sandbox_rw=[p.expanduser().resolve() for p in args.sandbox_rw],
         sandbox_ro=[p.expanduser().resolve() for p in args.sandbox_ro],
         trials=args.trials,
+        sandbox_env=args.sandbox_env,
     )
     install_signal_handlers()  # a killed run (SIGTERM/SIGHUP) still writes its report, like Ctrl-C
     code, report_path = run_eval(cfg)
