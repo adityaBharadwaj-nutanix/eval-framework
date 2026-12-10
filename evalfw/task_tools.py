@@ -46,11 +46,21 @@ def lint(task: Task) -> list[str]:
     for leaf in r.leaves(include_preferences=False):
         if leaf.group == "requirements" and leaf.graded_by == "judge" and leaf.type in ("executes", "behaves"):
             warnings.append(f"{leaf.id} [{leaf.type}] is judge-graded; consider a deterministic check (a hidden test in verify/)")
-        if leaf.check and "cmd" in leaf.check and "$EVALFW_VERIFY_DIR" in leaf.check["cmd"] and task.verify_dir is None:
-            warnings.append(f"{leaf.id}: check uses $EVALFW_VERIFY_DIR but the task has no verify/ directory")
+        warnings += [f"{leaf.id}: {w}" for w in _verify_refs_missing(leaf.check or {}, task.verify_dir)]
     if not r.check_leaves():
         warnings.append("no deterministic checks: every leaf depends on the judge")
     return warnings
+
+
+def _verify_refs_missing(check: dict[str, Any], verify_dir: Path | None) -> list[str]:
+    """Problems with the verify/ files a check refers to."""
+    files = [*(check.get("copy") or {}), *([check["stdout_file"]] if "stdout_file" in check else [])]
+    commands = [check.get(k) for k in ("cmd", "run", "tests", "precondition")]
+    uses_var = any("$EVALFW_VERIFY_DIR" in c or "${EVALFW_VERIFY_DIR}" in c
+                   for v in commands if v for c in ([v] if isinstance(v, str) else v))
+    if verify_dir is None:
+        return ["check uses files from verify/ but the task has no verify/ directory"] if files or uses_var else []
+    return [f"check refers to verify/{f}, which does not exist" for f in files if not (verify_dir / f).is_file()]
 
 
 def _run_all(task: Task, ws: wsmod.Workspace, name_status: list, log_dir: Path, verify: Path | None) -> dict[str, Any]:
@@ -169,7 +179,7 @@ _DRAFT_SCHEMA = """\
        "type": "implemented" | "executes" | "behaves" | "quality" | "process" | "other",
        "prereqs": ["<ids this depends on>"],            // optional
        "gate": true,                                     // optional: must-have; failing it fails the run
-       "check": {"cmd": "<bash command, exit 0 = met>", "baseline": "fail" | "pass"},   // optional
+       "check": <one check, see below>,                  // optional
        "notes": "<what the grader should look at>",       // optional
        "children": [ ... ]}                              // optional sub-requirements (then no check)
     ],
@@ -178,7 +188,22 @@ _DRAFT_SCHEMA = """\
   "prompt_issues": ["<anything a grader would check that the task prompt does not state, ambiguities, missing details>"],
   "verify_files_to_write": [{"leaf": "R2", "file": "verify/test_x.py", "what": "<what the hidden test should assert>"}],
   "questions_for_author": ["..."]
-}"""
+}
+
+A check is one of these (each may add "baseline": "fail" | "pass" and "timeout_s"):
+  {"run": "<command>" | ["<command>", ...],              // run commands and compare what they do
+   "exit": 0 | <code> | "nonzero",                       //   default 0
+   "stdin": "<text>",
+   "stdout": "<exact output>" | "stdout_file": "<file in verify/ holding the exact output>",
+   "stdout_contains": "<text>" | [...], "stdout_not_contains": ..., "stderr_contains": ..., "stderr_not_contains": ...,
+   "precondition": "<command that must exit 0 first>"}
+  {"tests": "<selector>" | [...] | "*",                  // tests pass with the project's framework
+   "framework": "auto" | "pytest" | "unittest" | "maven" | "gradle" | "go",
+   "args": "<extra arguments for the test command, e.g. -pl core,web for one Maven module>",
+   "copy": {"<file in verify/>": "<where it goes in the workspace>"}}   // hidden tests placed into the repo
+  {"unchanged": ["<glob>", ...]}                         // pre-existing matching files were not modified
+  {"cmd": "<bash command, exit 0 = met>"}                // anything else
+"run", "tests" and "cmd" also take "cwd": "<directory in the workspace to run in>"."""
 
 
 def _draft_prompt(prompt: str, notes: str | None, reference: str | None, workspace: Path) -> str:
@@ -211,15 +236,18 @@ modify anything.
   `gate: true` only for must-haves such as "the project still builds".
 - Use `type`: implemented (code inspection), executes (it builds/runs), behaves (observable behaviour
   is correct), quality, process, other. Allowed types: {", ".join(NODE_TYPES)}.
-- Prefer deterministic checks for `executes` and `behaves` leaves: a bash `check.cmd` run in the
-  workspace directory after the agent finishes (exit 0 = met). Use existing build/test commands where
-  they prove the requirement. Where a hidden test is needed, reference it as
-  `"$EVALFW_VERIFY_DIR/<file>"` and describe it under `verify_files_to_write` (the author writes it).
+- Prefer deterministic checks for `executes` and `behaves` leaves, run in the workspace directory after
+  the agent finishes. Prefer the built-in kinds, which need no script: `run` for a command's exit code
+  and output, `tests` for test cases (existing ones, or hidden tests in verify/ placed with `copy`),
+  `unchanged` to protect files. Use `cmd` only when these cannot express the check. Where a hidden file
+  is needed (a test, an expected-output file, a script), reference it (`copy`, `stdout_file`, or
+  `"$EVALFW_VERIFY_DIR/<file>"` in a command) and describe it under `verify_files_to_write` (the author
+  writes it).
   `baseline: "fail"` means the check must fail before the change (it proves the task);
   `baseline: "pass"` means it must already pass (it guards existing behaviour).
 - Error-path checks ("invalid input exits non-zero with a message") pass vacuously when the program
-  does not exist at all, because running a missing file also fails with a message. Make such checks
-  first confirm that a valid invocation works, e.g. `python3 prog.py 3 >/dev/null && ...`.
+  does not exist at all, because running a missing file also fails with a message. Give such a `run`
+  check a `precondition` that a valid invocation works, e.g. `"precondition": "python3 prog.py 3"`.
 - Do NOT include these house standards; evalfw adds them to every task automatically:
 {house}
   Do not use ids H1..H5.
