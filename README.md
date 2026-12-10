@@ -57,6 +57,8 @@ evalfw run --task ~/tasks/my-task --harness opencode -m AI-CAN/ntnx-laguna-s-2-1
 evalfw run --prompt task.md --expected expected.md --model claude-sonnet-5-5     # free mode
 evalfw run --prompt task.md --model gpt-5.5 --model-param reasoning=medium   # judge derives expectations
 evalfw run --task ~/tasks/my-task --model claude-sonnet-5-5 --trials 5        # 5 independent attempts, aggregated
+evalfw task from-change fce0a582b299 --jira ENG-923885 -o ~/tasks/eng-923885  # draft a task from a merged change
+evalfw task audit ~/tasks/eng-923885                       # are its checks too lenient or too strict?
 evalfw models                             # list model ids and parameters
 ```
 
@@ -133,10 +135,37 @@ my-task/
   verify/            optional  hidden verification files, copied in only after the executor finishes,
                                available to checks as $EVALFW_VERIFY_DIR (outside the workspace clone)
   reference.patch    optional  known-good solution, paths relative to the workspace directory
+  task.json          optional  pins the task to a base commit (see below)
+  setup.patch        optional  pinned tasks: applied on top of the base before the agent starts
+  REVIEW.md          optional  written by `task from-change`: what a person must still review
 ```
 
 Keep task directories **outside** the repository being evaluated; evalfw warns if the executor could
 read them. `examples/fizzbuzz/` is a complete example.
+
+### Pinned tasks (`task.json`)
+
+A task built from a real change should start at the commit before that change, whatever your clone
+looks like today. `task.json` records it:
+
+```json
+{
+  "schema": "evalfw.task/1",
+  "source": {"base": "c6b3b966f8c00c3606242fde9b628a5b4fb06a70",
+             "change": "fce0a582b29933752845bd47d7d7c57ddee3372f",
+             "repo": "https://nugerrit.ntnxdpro.com/main", "jira": "ENG-923885"},
+  "workdir": ""
+}
+```
+
+`run`, `task validate` and the replay harness then clone **the base commit** (and its history, up to
+`--git-history`) from the repository given by `-w`, which only has to contain that commit: its HEAD,
+branch and uncommitted changes are ignored, so `--clean` is not needed. The agent starts in `workdir`
+(relative to the repository root; default the root). `setup.patch`, if present, is applied on top of
+the base and becomes part of the baseline, for build settings every run needs (eng-959256's
+`.mvn/maven.config`). If the base is not in the repository, the run stops and says how to fetch it.
+`source.change`, `commits`, `repo`, `gerrit` and `jira` are for reference. `environment` names the
+repository's environment profile (below).
 
 ### The rubric
 
@@ -222,6 +251,108 @@ read them. `examples/fizzbuzz/` is a complete example.
    evalfw run --task ~/tasks/my-task --harness replay --model reference
    ```
 
+### Building a task from a merged change
+
+`evalfw task from-change` does most of the above for a change that is already merged, the way
+SWE-bench builds its tasks:
+
+```bash
+cd ~/main                                   # any clone that has the change
+evalfw task from-change fce0a582b299 --jira ENG-923885 --jira-file issue.md -o ~/tasks/eng-923885
+evalfw task from-change BASE..TIP -o ...    # a fix split across several commits
+evalfw task from-change 608818 -E serviceability -o ...           # a Gerrit change, through an environment profile
+evalfw task from-change https://nugerrit.ntnxdpro.com/c/main/+/608818/7 -o ...   # a given patchset
+```
+
+1. **Resolve**: the base is the commit's first parent (merge commits are refused: pass the range
+   they merged). A Gerrit change (a URL, `NUMBER[/PATCHSET]` or `gerrit:NUMBER`) is fetched from the
+   repo's remote on that host (else `origin`) into a private overlay repository under
+   `~/.cache/evalfw/gerrit/` that borrows your clone's objects, so your clone is never written to.
+   The default patchset is the latest, which for a merged change is the merged one; if it differs
+   from the patchset before it (a rebase on submit), REVIEW.md says so. The patchset's parent must
+   be in your clone, since later runs start there. The base's last 100 commits are searched for the
+   change itself, its exact revert and commits naming the Jira key, which the agent could find with
+   `git log`.
+2. **Split**: files matching the test globs (`test_*.py`, `*_test.py`, `tests/**`, `src/test/**`,
+   `*_test.go`, `*Test.java`, `*.spec.ts`, plus `--test-glob`) are the change's tests; their
+   post-change contents go to `verify/`. The rest is `reference.patch`.
+3. **Run the tests**: each test file is run `--runs` times (default 3) on the base with the tests
+   in place, and on the base with the reference applied, exactly as its check will run (a `tests`
+   check that `copy`s every changed test file into place). Results are read **per test** where the
+   framework reports them: JUnit XML from pytest, Maven Surefire and Gradle, `go test -json`, or the
+   report of an environment's test runner. Each test is classified on its own: fail → pass every
+   time becomes a check (FAIL_TO_PASS, under R1); pass → pass joins its file's regression guard
+   (PASS_TO_PASS, prerequisite R1); anything else (flaky, skipped, fails after, never passes,
+   cannot run) is dropped and listed with its log. Without per-test results (unittest), the file is
+   one unit. `--granularity` sets the leaves: `case` (one per test), `file` (one per file, selecting
+   just its FAIL_TO_PASS tests) or `auto` (per test for Python and Go; per file for Maven and Gradle,
+   where every check run is a build). `--python` and `--test-args` are recorded in the checks.
+4. **Interface screen**: test files that use names the fix introduces (new functions, classes,
+   constants, flags or modules that do not occur at the base) are flagged: they fail correct fixes
+   that chose other names.
+5. **Draft**: an LLM (`--model`, read-only in a clone of the base) writes the prompt from the commit
+   message(s) and `--jira-file`, stating the problem rather than the fix, and the judge's notes; then
+   judge-graded leaves around the fixed check leaves, and clearer criteria for them (each starts
+   as the test's docstring or name). A leak screen flags prompt sentences that share new names or
+   6-word phrases with the fix. `--no-llm` skips this: the prompt is then the commit message, marked
+   for rewriting.
+6. **Write and validate**: `task.json`, `prompt.md`, `expected.md`, `rubric.json` (`"draft": true`),
+   `reference.patch`, `verify/` and `REVIEW.md`, then `task validate` runs and its table goes into
+   `REVIEW.md`. `--audit` also runs the check audit (below).
+
+`REVIEW.md` is the checklist: flagged prompt sentences, interface-dependent tests (state the name in
+the prompt, make the leaf judge-graded, or rewrite the test), dropped tests, the drafter's questions,
+history warnings, and the audit and calibration commands. Delete it and remove `"draft": true` when
+done. Logs of the test runs are under `~/.evalfw/from-change/`.
+
+Tests that need a build environment evalfw can't set up (a built view, a container) fail both before
+and after and are dropped, unless the repository has an environment profile whose test runner can
+run them. Reading Jira through its API is not implemented: pass the issue text with `--jira-file`.
+
+### Environment profiles
+
+What every task from one repository needs to build and test is described once, by whoever knows
+the build, in `~/.config/evalfw/environments/<name>.json` (`$EVALFW_ENVIRONMENTS`), and a task
+names it in `task.json` (`"environment": "serviceability"`; `from-change -E NAME` records it):
+
+```json
+{
+  "schema": "evalfw.environment/1",
+  "description": "serviceability: Python unit tests in the el9 build container, against a built view",
+  "setup_patch": "serviceability/setup.patch",
+  "test_runner": "serviceability/run_tests.sh",
+  "env": {"EVALFW_SVC_VIEW": "~/main/views/snmp-id"},
+  "sandbox_ro": [], "sandbox_rw": [], "sandbox_env": []
+}
+```
+
+All keys but `schema` are optional; paths are relative to the profile. `setup_patch` is applied on
+top of every task's base, before the task's own `setup.patch` (`.mvn/maven.config` and the like).
+`env` is set for checks. The `sandbox_*` lists extend `--sandbox-ro/-rw/-env` for runs. A `tests`
+check with `"runner": "environment"` runs `<test_runner> <selector>...` instead of the framework's
+command; the runner exits 0 (passed), 1 (failed, or nothing ran) or 127 (its environment is missing:
+the leaf is unverifiable), gets `EVALFW_TEST_FRAMEWORK` and `EVALFW_TEST_ARGS`, and may write
+`{"<selector>": "passed" | "failed" | "skipped"}` to `$EVALFW_TEST_REPORT` for per-test results.
+The full contract is in `evalfw/environment.py`. A task whose profile is missing on this machine
+fails to load, with the path it looked for.
+
+### Auditing a task's checks
+
+```bash
+evalfw task audit ~/tasks/eng-923885 -w ~/main          # generates variants on first use, then reruns them
+evalfw task audit ~/tasks/eng-923885 -w ~/main --regenerate
+```
+
+A check that passes a wrong fix inflates scores; one that fails a correct fix written differently
+punishes agents for not copying the reference. The audit (after UTBoost) has an LLM plan plausible
+**wrong** variants (partial fixes, common mistakes; default 3) and **correct** variants written
+differently (default 2) from the prompt, the reference and the judge's notes, never the hidden tests,
+then write each one in its own clone of the base, inside the executor's sandbox. Every check leaf
+runs on the reference and on each variant. A wrong variant that passes every check is a **gap**; a
+check that fails the reference or a correct variant is **too strict**. Variants are saved in
+`<task>/audit/variants/` (with `variants.json`) and rerun without an LLM on later audits, e.g. after
+fixing a check. Results go to `<task>/audit/report.md` and to REVIEW.md while it exists.
+
 ## How a run works
 
 1. **Workspace**: a fresh clone of your HEAD in a new random directory under
@@ -229,6 +360,7 @@ read them. `examples/fizzbuzz/` is a complete example.
    HEAD and its history (the last 100 commits by default, `--git-history`): no other branches, tags,
    stashes, reflogs or remotes, so `git log --all` cannot show the executor a later fix. Local changes
    are carried over (unless `--clean`) and a *baseline* commit is recorded. Your repo is only read.
+   A pinned task (`task.json`) clones its base commit instead, plus `setup.patch`, and carries nothing.
 2. **Execute**: the harness gets only the task prompt and runs in the sandbox (see *Executor
    isolation*). Its transcript, tool calls, token usage and final message are recorded. The expected
    outcomes and rubric are written to the run dir only after this step.
@@ -406,10 +538,13 @@ evalfw/
   workspace.py        per-run clone (HEAD history only), change capture, judge tamper check, patch apply/restore
   sandbox.py          bwrap sandbox for the executor (what it can see), wrapper scripts
   leakscan.py         transcript scan for signs the executor looked for or saw hidden material
-  task.py             task directory loading
+  task.py             task directory loading, task.json (pinned base)
   rubric.py           rubric schema, validation, house standards, tree scoring
-  checks.py           deterministic checks (commands, unchanged files)
+  checks.py           deterministic checks (commands, test frameworks, runners, per-test results, unchanged files)
   task_tools.py       `task validate` and `task draft`
+  mine.py             `task from-change`: tasks from merged changes and Gerrit (split, per-test runs, screens, drafts)
+  environment.py      per-repository environment profiles (setup patch, test runner, sandbox additions)
+  audit.py            `task audit`: checks against generated wrong and correct variants
   harness/base.py     Harness / Session contract, ToolCall normalization, transcripts
   harness/cursor.py   Cursor adapter (cursor-sdk local agents)
   harness/opencode.py OpenCode adapter (`opencode run --format json` subprocess per turn)

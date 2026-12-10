@@ -12,6 +12,14 @@ Flow:
    result commit; anything else is a judge side effect and is reported.
 4. ``cleanup``: remove the clone (unless kept).
 
+A *pinned* task (``task.json``, see ``evalfw.task``) names its base commit, so the
+clone starts there instead of at the source HEAD. The source repo then only has to
+contain that commit: its HEAD, branch and uncommitted changes are ignored, and the
+agent's directory is the task's ``workdir``, not the one ``--workspace`` points at.
+The setup patches (the environment profile's, then the task's own ``setup.patch``:
+build settings, pinned versions) are applied on top of the base and become part of
+the baseline.
+
 Why a clone and not ``git worktree``: a worktree shares the source repo's
 object store and refs, so ``git log --all`` (other branches, stashes, reflogs,
 remote-tracking refs) could show the agent a later fix. The clone holds only
@@ -55,6 +63,15 @@ DEFAULT_WORKTREE_ROOT = "~/.cache/evalfw/worktrees"
 
 class WorkspaceError(Exception):
     pass
+
+
+@dataclass
+class Pin:
+    """Where a pinned task starts: a base commit, the agent's directory in it and an optional setup patch."""
+
+    base: str  # a commit id, full or abbreviated
+    workdir: str = ""  # directory the agent starts in, relative to the repo root; "" is the root
+    setup_patches: list[Path] = field(default_factory=list)  # applied in order at the repo root, on top of the base
 
 
 def worktree_root() -> Path:
@@ -119,6 +136,8 @@ class Workspace:
     history_depth: int | None = None  # None: full history
     result_commit: str | None = None
     removed: bool = False
+    pinned: bool = False  # started at a task's base commit (source_head is that commit)
+    setup_patches: list[str] = field(default_factory=list)  # applied on top of the base, in order
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +154,8 @@ class Workspace:
             "method": "clone",
             "history_depth": self.history_depth or "full",
             "worktree_removed": self.removed,
+            "pinned": self.pinned,
+            **({"setup_patches": self.setup_patches} if self.setup_patches else {}),
         }
 
 
@@ -186,9 +207,35 @@ def resolve_repo(source: Path) -> tuple[Path, str, str, str | None]:
     return top, str(src.relative_to(top)), head.stdout.strip(), branch
 
 
+def resolve_pin(source: Path, pin: Pin) -> str:
+    """The full id of a pinned task's base commit in the repo at ``source``; raise if it is not there."""
+    top = resolve_repo(source)[0]
+    proc = git(["rev-parse", "-q", "--verify", f"{pin.base}^{{commit}}"], top, check=False)
+    if proc.returncode != 0:
+        raise WorkspaceError(
+            f"the task is pinned to base commit {pin.base[:12]}, which is not in {top}.\n"
+            "  Run from (or pass --workspace) a clone of the task's repository that has this commit, or fetch it:\n"
+            f"  git -C {top} fetch <remote> {pin.base}"
+        )
+    return proc.stdout.strip()
+
+
+def _check_workdir(workdir: str) -> str:
+    wd = workdir.strip().strip("/")
+    if wd in ("", "."):
+        return ""
+    if Path(wd).is_absolute() or ".." in Path(wd).parts:
+        raise WorkspaceError(f"workdir {workdir!r} must be a path inside the repository")
+    return wd
+
+
 def prepare(source: Path, dest: Path, *, carry_uncommitted: bool = True,
-            history_depth: int | None = DEFAULT_HISTORY_DEPTH) -> Workspace:
+            history_depth: int | None = DEFAULT_HISTORY_DEPTH, pin: Pin | None = None) -> Workspace:
+    """Clone ``source`` into ``dest``. With ``pin``, start at its base commit (uncommitted changes are never carried)."""
     top, subdir, head, branch = resolve_repo(source)
+    if pin is not None:
+        head, subdir, branch = resolve_pin(top, pin), _check_workdir(pin.workdir), None
+        carry_uncommitted = False
     if dest.exists():
         raise WorkspaceError(f"workspace destination {dest} already exists")
     if history_depth is not None and history_depth < 1:
@@ -209,12 +256,18 @@ def prepare(source: Path, dest: Path, *, carry_uncommitted: bool = True,
         agent_cwd=(dest / subdir) if subdir not in ("", ".") else dest,
         baseline=head,
         history_depth=history_depth,
+        pinned=pin is not None,
     )
     try:
         if carry_uncommitted:
             _carry_changes(ws)
+        for patch in pin.setup_patches if pin is not None else []:
+            _apply_setup_patch(ws, patch)
         git(["add", "-A"], dest)
-        msg = "evalfw: baseline" + (" (source HEAD + uncommitted changes)" if carry_uncommitted else "")
+        if pin is not None:
+            msg = "evalfw: baseline" + (" (task base + setup patches)" if ws.setup_patches else "")
+        else:
+            msg = "evalfw: baseline" + (" (source HEAD + uncommitted changes)" if carry_uncommitted else "")
         git(["commit", "-q", "--no-verify", "--allow-empty", "-m", msg], dest)
         ws.baseline = _out(["rev-parse", "HEAD"], dest)
         ws.agent_cwd.mkdir(parents=True, exist_ok=True)
@@ -233,6 +286,13 @@ def _clone_head(top: Path, head: str, dest: Path, history_depth: int | None) -> 
          top.as_uri(), head], dest)
     git(["checkout", "-q", "--detach", head], dest)
     git(["reflog", "expire", "--expire=all", "--all"], dest, check=False)
+
+
+def _apply_setup_patch(ws: Workspace, patch: Path) -> None:
+    proc = git(["apply", "--binary", "--whitespace=nowarn", str(patch.resolve())], ws.path, check=False)
+    if proc.returncode != 0:
+        raise WorkspaceError(f"the setup patch {patch} does not apply to the task's base commit: {proc.stderr.strip()}")
+    ws.setup_patches.append(str(patch))
 
 
 def _carry_changes(ws: Workspace) -> None:

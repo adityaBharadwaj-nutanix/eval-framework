@@ -5,6 +5,8 @@
     evalfw run --task <task-dir> --model <id> --trials 5              # 5 independent trials, aggregated
     evalfw task validate <task-dir>
     evalfw task draft --prompt task.md [--expected notes.md] [--reference fix.patch] --out <task-dir>
+    evalfw task from-change <commit | BASE..TIP | gerrit change> --out <task-dir> [--jira KEY] [--jira-file issue.md]
+    evalfw task audit <task-dir> [--regenerate]
     evalfw models [--harness cursor|opencode|niva-agent|replay] [--workspace DIR]
 """
 
@@ -18,6 +20,7 @@ from pathlib import Path
 
 from evalfw.harness import available, get_harness
 from evalfw.harness.base import HarnessError, ModelSpec
+from evalfw.mine import DEFAULT_RUNS, DEFAULT_TEST_GLOBS
 from evalfw.sandbox import DEFAULT_ISOLATION, ENV_ENV, ISOLATION_MODES, RO_ENV, RW_ENV
 from evalfw.workspace import DEFAULT_HISTORY_DEPTH
 from evalfw.scoring import DEFAULT_PASS_THRESHOLD, DEFAULT_USER_WEIGHT, normalize_user_weight
@@ -77,8 +80,10 @@ def _build_parser() -> argparse.ArgumentParser:
     r.add_argument("--pc-host", default=None, metavar="HOST[:PORT]", help="niva-agent only: the Prism Central to evaluate against (default: $PC_HOST). Credentials come from PC_USERNAME/PC_PASSWORD or PC_API_KEY")
     r.add_argument("--judge-model", default=DEFAULT_JUDGE_MODEL, help=f"judge model id (default: {DEFAULT_JUDGE_MODEL})")
     r.add_argument("--judge-param", action="append", default=[], metavar="KEY=VALUE", help="judge model parameter, repeatable")
-    r.add_argument("--workspace", "-w", type=Path, default=None, help="git repo (or subdirectory) to run in (default: current directory)")
-    r.add_argument("--clean", action="store_true", help="start from the last commit only; do not carry uncommitted/untracked changes")
+    r.add_argument("--workspace", "-w", type=Path, default=None, help="git repo (or subdirectory) to run in (default: current directory). "
+                   "For a pinned task (task.json), any clone that has the task's base commit")
+    r.add_argument("--clean", action="store_true", help="start from the last commit only; do not carry uncommitted/untracked changes "
+                   "(pinned tasks always start clean at their base commit)")
     r.add_argument("--git-history", type=_history_depth, default=DEFAULT_HISTORY_DEPTH, metavar="N|full",
                    help="commits of HEAD's history in the executor's clone of the workspace (default: %(default)s); "
                         "other branches and stashes are never copied")
@@ -114,7 +119,8 @@ def _build_parser() -> argparse.ArgumentParser:
     tsub = t.add_subparsers(dest="task_command", required=True)
     tv = tsub.add_parser("validate", help="check a task's rubric, and run its checks on the baseline and the reference patch")
     tv.add_argument("task_dir", type=Path)
-    tv.add_argument("--workspace", "-w", type=Path, default=None, help="git repo the task runs in (default: current directory)")
+    tv.add_argument("--workspace", "-w", type=Path, default=None, help="git repo the task runs in (default: current directory); "
+                    "for a pinned task, any clone that has its base commit")
     tv.add_argument("--no-checks", action="store_true", help="only validate the rubric; do not run checks")
     tv.add_argument("--clean", action="store_true", help="start from the last commit only; do not carry uncommitted/untracked changes")
     tv.add_argument("--out", type=Path, default=None, help="where to keep check logs (default: ~/.evalfw/validate/...)")
@@ -128,6 +134,57 @@ def _build_parser() -> argparse.ArgumentParser:
     td.add_argument("--model-param", action="append", default=[], metavar="KEY=VALUE")
     td.add_argument("--timeout", type=float, default=15, help="minutes (default: 15)")
     td.add_argument("--clean", action="store_true", help="start from the last commit only")
+
+    fc = tsub.add_parser("from-change", help="draft a task from a merged change: base commit, reference, checks from "
+                         "its tests, prompt and rubric (marked draft until you review it)")
+    fc.add_argument("change", help="a commit (its first parent is the base), a range BASE..TIP, or a Gerrit change: "
+                    "a URL, NUMBER[/PATCHSET] or gerrit:NUMBER (default patchset: the latest, i.e. the merged one)")
+    fc.add_argument("--out", "-o", required=True, type=Path, help="task directory to create")
+    fc.add_argument("--workspace", "-w", type=Path, default=None,
+                    help="the repository that has the change (default: current directory); a subdirectory becomes the "
+                         "agent's starting directory")
+    fc.add_argument("--workdir", default=None, help="the agent's starting directory, relative to the repository root "
+                    "(default: where --workspace points)")
+    fc.add_argument("--jira", default=None, metavar="KEY", help="Jira key, recorded in task.json and searched for in the "
+                    "base's history")
+    fc.add_argument("--jira-file", type=Path, default=None, metavar="FILE",
+                    help="the issue's text (summary, description, comments), for drafting the prompt")
+    fc.add_argument("--test-glob", action="append", default=[], metavar="GLOB",
+                    help="more paths that are tests, repeatable (added to: " + ", ".join(DEFAULT_TEST_GLOBS) + ")")
+    fc.add_argument("--runs", type=_positive_int, default=DEFAULT_RUNS,
+                    help="runs of each test file before and after the change; flaky ones are dropped (default: %(default)s)")
+    fc.add_argument("--python", default=None, help="interpreter for Python tests (default: python3); recorded in the checks")
+    fc.add_argument("--test-args", default=None, help="extra arguments for every test command, recorded in the checks")
+    fc.add_argument("--test-timeout", type=float, default=None, metavar="SECONDS",
+                    help="timeout per test file run (default: 600)")
+    fc.add_argument("--setup-patch", type=Path, default=None, metavar="FILE",
+                    help="patch applied on top of the base before the agent and the tests start (build settings); "
+                         "saved as setup.patch")
+    fc.add_argument("--model", default=DEFAULT_JUDGE_MODEL, help=f"drafting model on cursor (default: {DEFAULT_JUDGE_MODEL})")
+    fc.add_argument("--model-param", action="append", default=[], metavar="KEY=VALUE")
+    fc.add_argument("--timeout", type=float, default=15, help="minutes per drafting step (default: 15)")
+    fc.add_argument("--no-llm", action="store_true", help="do not draft with an LLM: the prompt is the commit message, "
+                    "marked for rewriting, and the rubric has only the check leaves")
+    fc.add_argument("--no-validate", action="store_true", help="do not run `task validate` on the result")
+    fc.add_argument("--environment", "-E", default=None, metavar="NAME",
+                    help="the repository's environment profile (~/.config/evalfw/environments/NAME.json): its setup "
+                         "patch and test runner are used, and the task records it")
+    fc.add_argument("--granularity", choices=("auto", "case", "file"), default="auto",
+                    help="check leaves per test (case) or per test file (file); auto: per test for Python and Go, per "
+                         "file for Maven and Gradle, where each run is a build (default: %(default)s)")
+    fc.add_argument("--audit", action="store_true", help="also run `task audit`: generated wrong and correct variants "
+                    "of the fix against the checks")
+
+    ta = tsub.add_parser("audit", help="test a task's checks against generated wrong and correct variants of the fix")
+    ta.add_argument("task_dir", type=Path)
+    ta.add_argument("--workspace", "-w", type=Path, default=None,
+                    help="a clone that has the task's base commit (default: current directory)")
+    ta.add_argument("--regenerate", action="store_true", help="generate new variants even if the task has saved ones")
+    ta.add_argument("--wrong", type=_positive_int, default=3, help="wrong variants to generate (default: %(default)s)")
+    ta.add_argument("--correct", type=_positive_int, default=2, help="correct variants to generate (default: %(default)s)")
+    ta.add_argument("--model", default=DEFAULT_JUDGE_MODEL, help=f"model on cursor that writes the variants (default: {DEFAULT_JUDGE_MODEL})")
+    ta.add_argument("--model-param", action="append", default=[], metavar="KEY=VALUE")
+    ta.add_argument("--timeout", type=float, default=15, help="minutes per agent turn (default: 15)")
 
     m = sub.add_parser("models", help="list models available on a harness")
     m.add_argument("--harness", default="cursor", choices=available())
@@ -195,6 +252,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     sources = [s.strip() for s in args.setting_sources.split(",") if s.strip()] if args.setting_sources else None
+    env = task.environment if task is not None else None  # the repository's environment profile
 
     cfg = EvalConfig(
         prompt_path=task.prompt_path if task else args.prompt.expanduser().resolve(),
@@ -208,7 +266,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         pass_threshold=args.pass_threshold,
         timeout_s=args.timeout * 60,
         judge_timeout_s=args.judge_timeout * 60,
-        carry_uncommitted=not args.clean,
+        carry_uncommitted=not args.clean and not (task is not None and task.pin is not None),
         history_depth=args.git_history,
         keep_workspace=args.keep_workspace,
         setting_sources=sources,
@@ -217,10 +275,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
         task=task,
         pc_host=os.environ.get("PC_HOST") if args.harness == "niva-agent" else None,
         isolation=args.isolation,
-        sandbox_rw=[p.expanduser().resolve() for p in args.sandbox_rw],
-        sandbox_ro=[p.expanduser().resolve() for p in args.sandbox_ro],
+        sandbox_rw=[p.expanduser().resolve() for p in args.sandbox_rw] + (env.sandbox_rw if env else []),
+        sandbox_ro=[p.expanduser().resolve() for p in args.sandbox_ro] + (env.sandbox_ro if env else []),
         trials=args.trials,
-        sandbox_env=args.sandbox_env,
+        sandbox_env=args.sandbox_env + (env.sandbox_env if env else []),
     )
     install_signal_handlers()  # a killed run (SIGTERM/SIGHUP) still writes its report, like Ctrl-C
     code, report_path = run_eval(cfg)
@@ -295,6 +353,11 @@ def _cmd_task(args: argparse.Namespace) -> int:
         print(text)
         return 0 if ok else 1
 
+    if args.task_command == "from-change":
+        return _cmd_from_change(args)
+    if args.task_command == "audit":
+        return _cmd_audit(args)
+
     harness = get_harness("cursor")
     try:
         harness.preflight()
@@ -316,6 +379,71 @@ def _cmd_task(args: argparse.Namespace) -> int:
     print(f"Draft task written to {out}. Review rubric.json, write any verify/ files, remove \"draft\": true, "
           f"then run `evalfw task validate {out}`.")
     return 0
+
+
+def _cmd_from_change(args: argparse.Namespace) -> int:
+    from evalfw.mine import from_change
+    from evalfw.task import TaskError
+    from evalfw.workspace import WorkspaceError
+
+    harness = model = None
+    try:
+        if not args.no_llm:
+            harness = get_harness("cursor")
+            harness.preflight()  # fail before the tests run, not after
+            model = ModelSpec.parse(args.model, args.model_param)
+        if args.jira_file is not None and not args.jira_file.expanduser().is_file():
+            raise ValueError(f"--jira-file {args.jira_file} does not exist")
+        if args.setup_patch is not None and not args.setup_patch.expanduser().is_file():
+            raise ValueError(f"--setup-patch {args.setup_patch} does not exist")
+        mined = from_change(
+            source=(args.workspace or Path.cwd()).expanduser().resolve(),
+            spec=args.change,
+            out_dir=args.out,
+            jira=args.jira,
+            jira_file=args.jira_file,
+            test_globs=args.test_glob,
+            runs=args.runs,
+            python=args.python,
+            test_args=args.test_args,
+            test_timeout_s=args.test_timeout,
+            setup_patch=args.setup_patch,
+            workdir=args.workdir,
+            environment=args.environment,
+            granularity=args.granularity,
+            audit=args.audit,
+            harness=harness,
+            model=model,
+            llm_timeout_s=args.timeout * 60,
+            validate=not args.no_validate,
+        )
+    except (HarnessError, ValueError, WorkspaceError, TaskError) as e:  # MineError, ProfileError are ValueErrors
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print("\n".join(mined.summary))
+    return 0 if mined.validated_ok is not False and mined.audit_ok is not False else 1
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from evalfw.audit import AuditError, audit_task, load_variants
+    from evalfw.task import TaskError, load_task
+    from evalfw.workspace import WorkspaceError
+
+    try:
+        task = load_task(args.task_dir)
+        harness = model = None
+        if args.regenerate or not load_variants(task):
+            harness = get_harness("cursor")
+            harness.preflight()
+            model = ModelSpec.parse(args.model, args.model_param)
+        result = audit_task(task, (args.workspace or Path.cwd()).expanduser().resolve(), harness=harness, model=model,
+                            regenerate=args.regenerate, n_wrong=args.wrong, n_correct=args.correct,
+                            timeout_s=args.timeout * 60)
+    except (AuditError, HarnessError, TaskError, WorkspaceError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print("\n".join(result.summary))
+    return 0 if result.ok else 1
 
 
 def main(argv: list[str] | None = None) -> int:

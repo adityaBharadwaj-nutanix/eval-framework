@@ -31,6 +31,11 @@ Four kinds:
   a glob may be modified, deleted or renamed by the executor (new files are
   allowed). This catches "fix the test instead of the code".
 
+A ``tests`` check may name a ``runner``: ``"environment"`` (the task's environment profile's
+test runner, see evalfw.environment) or a file in verify/. The command is then
+``<runner> <selector>...``; the runner decides how to run them (a container, a build tree) and
+exits 0 / 1 / 127 (passed / failed / environment problem).
+
 ``cmd``, ``run`` and ``tests`` also take ``cwd`` (a directory in the workspace
 to run in, e.g. one Maven module) and ``copy`` (``{"<file in verify/>":
 "<workspace path>"}``): hidden files, typically tests, are copied into the
@@ -43,6 +48,7 @@ Commands run with your user's permissions, like the executor itself.
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import shlex
@@ -203,8 +209,10 @@ def _decode(b: Any) -> str:
 
 
 def check_env(*, verify_dir: Path | None, workspace: Path, worktree: Path, baseline: str,
-              run_dir: Path | None = None) -> dict[str, str]:
+              run_dir: Path | None = None, extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment checks run with. ``extra``: the task's environment profile (see evalfw.environment)."""
     env = dict(os.environ)
+    env.update(extra or {})
     if run_dir is not None:
         # The executor's output: what answer-kind checks (conversational agents) grade.
         env.update({
@@ -453,6 +461,8 @@ def build_test_command(check: dict[str, Any], cwd: Path, env: dict[str, str]) ->
     """(bash command, framework) for a 'tests' check. Raises _SetupError when it cannot be built."""
     selectors = [_expand(s, env) for s in _as_list(check["tests"])]
     everything = selectors == ["*"]
+    if check.get("runner"):
+        return _runner_path(check["runner"], env) + " " + " ".join(shlex.quote(s) for s in selectors), "runner"
     framework = check.get("framework", "auto")
     python = check.get("python", "python3")
     extra = f" {check['args']}" if check.get("args") else ""  # passed through verbatim (bash expands $VARS)
@@ -496,6 +506,24 @@ def build_test_command(check: dict[str, Any], cwd: Path, env: dict[str, str]) ->
     return " && ".join(parts), framework
 
 
+def _runner_path(runner: str, env: dict[str, str]) -> str:
+    if runner == "environment":
+        path = env.get("EVALFW_TEST_RUNNER") or ""
+        if not path:
+            raise _SetupError("the check uses the environment's test runner, but the task has no environment profile "
+                              "with a test_runner")
+    else:
+        path = str(_verify_dir(env) / runner)
+    if not os.access(path, os.X_OK):
+        raise _SetupError(f"test runner {path} does not exist or is not executable")
+    return shlex.quote(path)
+
+
+def _runner_env(check: dict[str, Any], env: dict[str, str], report: str = "") -> dict[str, str]:
+    return {**env, "EVALFW_TEST_FRAMEWORK": str(check.get("framework") or ""),
+            "EVALFW_TEST_ARGS": str(check.get("args") or ""), "EVALFW_TEST_REPORT": report}
+
+
 def _unittest_command(python: str, selector: str, cwd: Path) -> str:
     """unittest for one selector. A file path runs through `discover`, which imports the file from its own
     directory: `python -m unittest tests/test_x.py` would import the dotted name `tests.test_x`, which a
@@ -529,10 +557,174 @@ def _no_tests_ran(framework: str, output: str) -> str | None:
 def run_tests(node: Node, cwd: Path, env: dict[str, str], log_dir: Path) -> CheckResult:
     """A 'tests' check: the named tests (or the whole suite) pass with the project's test framework."""
     cmd, framework = build_test_command(node.check, cwd, env)
+    if framework == "runner":
+        env = _runner_env(node.check, env, env.get("EVALFW_TEST_REPORT", ""))
     timeout = float(node.check.get("timeout_s") or DEFAULT_CHECK_TIMEOUT_S)
     details = _PYTEST_EXIT if framework == "pytest" else {5: "no tests ran"} if framework == "unittest" else None
     return _run_shell(node.id, "tests", cmd, cwd, env, timeout, log_dir / f"{node.id}.log",
                       exit_details=details, label=framework, vacuous=lambda out: _no_tests_ran(framework, out))
+
+
+# --- per-test results (for `task from-change`) ---------------------------------------------------------
+
+CASE_STATUSES = ("passed", "failed", "skipped")
+_REPORT_DIRS = (("target", "surefire-reports"), ("build", "test-results"))
+
+
+def _junit_cases(xml_text: str) -> list[tuple[str, str, str]]:
+    """(classname, name, status) for every testcase in a JUnit XML report."""
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+    out = []
+    for tc in root.iter("testcase"):
+        tags = {child.tag for child in tc}
+        status = "failed" if tags & {"failure", "error"} else "skipped" if "skipped" in tags else "passed"
+        out.append((tc.get("classname") or "", tc.get("name") or "", status))
+    return out
+
+
+def _merge(cases: dict[str, str], key: str, status: str) -> None:
+    """A selector that names several results (parameters, repeats) fails if any fails."""
+    rank = {"failed": 2, "passed": 1, "skipped": 0}
+    if key not in cases or rank[status] > rank[cases[key]]:
+        cases[key] = status
+
+
+def _pytest_selector(file: str, classname: str, name: str) -> str:
+    """pytest's JUnit classname is the module's dotted path (from its rootdir) plus any classes."""
+    parts = classname.split(".")
+    stem = Path(file).stem
+    classes = parts[len(parts) - 1 - parts[::-1].index(stem) + 1:] if stem in parts else []
+    return "::".join([file, *classes, name])
+
+
+def _report_files(root: Path) -> list[Path]:
+    """Maven Surefire and Gradle XML reports under ``root``."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", ".python")]
+        parts = Path(dirpath).parts
+        if any(len(parts) >= len(rd) and parts[-len(rd):] == rd for rd in _REPORT_DIRS) or \
+                (len(parts) >= 3 and parts[-3:-1] == ("build", "test-results")):
+            for f in filenames:
+                path = Path(dirpath) / f
+                if f.startswith("TEST-") and f.endswith(".xml"):
+                    found.append(path)
+    return found
+
+
+def _jvm_cases(framework: str, root: Path) -> dict[str, str] | None:
+    files = _report_files(root)
+    if not files:
+        return None
+    cases: dict[str, str] = {}
+    for f in files:
+        for classname, name, status in _junit_cases(f.read_text(encoding="utf-8", errors="replace")):
+            method = re.split(r"[(\[]", name, maxsplit=1)[0].strip()
+            if not method:
+                continue
+            if framework == "maven":
+                _merge(cases, f"{classname.rsplit('.', 1)[-1]}#{method}", status)
+            else:
+                _merge(cases, f"{classname}.{method}", status)
+    return cases
+
+
+def _go_cases(output: str, package: str) -> tuple[dict[str, str], bool]:
+    """Top-level test results from `go test -json` output, and whether any test ran."""
+    cases: dict[str, str] = {}
+    for line in output.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        test = ev.get("Test") or ""
+        if not test or "/" in test or ev.get("Action") not in ("pass", "fail", "skip"):
+            continue
+        status = {"pass": "passed", "fail": "failed", "skip": "skipped"}[ev["Action"]]
+        _merge(cases, f"{package}:^{test}$", status)
+    return cases, bool(cases)
+
+
+def run_test_cases(node: Node, *, cwd: Path, env: dict[str, str], log_dir: Path,
+                   report_dir: Path) -> tuple[CheckResult, dict[str, str] | None]:
+    """Run a ``tests`` check that selects one file, package or class, and also return the result of each
+    test in it: ``{selector: passed | failed | skipped}``, with selectors a ``tests`` check accepts. The
+    cases are None when the framework gave no per-test results (unittest, a runner that wrote no report,
+    a build that failed before the tests ran)."""
+    check = dict(node.check)
+    log_path = log_dir / f"{node.id}.log"
+    report = report_dir / f"{node.id}-{time.monotonic_ns()}"
+    selector = _as_list(check["tests"])[0]
+    try:
+        with _copied_verify_files(check.get("copy"), env, cwd):
+            where = _check_cwd(check, cwd)
+            report_dir.mkdir(parents=True, exist_ok=True)
+            if check.get("runner"):
+                framework = "runner"
+                env = {**env, "EVALFW_TEST_REPORT": str(report) + ".json"}
+            else:
+                _, framework = build_test_command(check, where, env)
+                if framework == "go":  # -json output replaces the usual "no tests ran" detection
+                    return _go_test_cases(node.id, check, selector, where, env, log_path)
+                if framework == "pytest":
+                    check["args"] = f"{check.get('args') or ''} --junitxml={shlex.quote(str(report) + '.xml')}".strip()
+                    check["framework"] = "pytest"
+                elif framework in ("maven", "gradle"):
+                    # Reports from earlier runs (build output is git-ignored, so it survives) must not be read as
+                    # this run's: an earlier run can end a moment before this one starts.
+                    for old in _report_files(where):
+                        old.unlink(missing_ok=True)
+            res = run_tests(Node(id=node.id, criterion=node.criterion, check=check), where, env, log_dir)
+    except _SetupError as e:
+        write_text(log_path, f"[check could not be set up: {e}]\n")
+        return CheckResult(node.id, "tests", "unverifiable", str(e), log_path=str(log_path)), None
+    except _NotMet as e:
+        write_text(log_path, f"[{e}]\n")
+        return CheckResult(node.id, "tests", "not_met", str(e), log_path=str(log_path)), None
+    cases: dict[str, str] | None = None
+    if framework == "runner":
+        f = Path(str(report) + ".json")
+        try:
+            raw = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
+        except json.JSONDecodeError:
+            raw = None
+        if isinstance(raw, dict):
+            cases = {str(k): v for k, v in raw.items() if v in CASE_STATUSES}
+    elif framework == "pytest":
+        f = Path(str(report) + ".xml")
+        if f.is_file():
+            cases = {}
+            for classname, name, status in _junit_cases(f.read_text(encoding="utf-8", errors="replace")):
+                _merge(cases, _pytest_selector(selector, classname, name), status)
+    elif framework in ("maven", "gradle"):
+        cases = _jvm_cases(framework, where)
+    return res, cases or None
+
+
+def _go_test_cases(check_id: str, check: dict[str, Any], selector: str, where: Path, env: dict[str, str],
+                   log_path: Path) -> tuple[CheckResult, dict[str, str] | None]:
+    check = {**check, "args": f"{check.get('args') or ''} -json".strip()}
+    cmd, _ = build_test_command(check, where, env)
+    timeout = float(check.get("timeout_s") or DEFAULT_CHECK_TIMEOUT_S)
+    run = _exec(cmd, where, env, timeout)
+    write_text(log_path, run.log())
+    cases, ran = _go_cases(run.stdout, selector.split(":", 1)[0])
+    if run.error or run.returncode in ENV_ERROR_CODES:
+        status = "unverifiable"
+    elif run.timed_out:
+        status = "not_met"
+    else:
+        status = "met" if run.returncode == 0 and ran else "not_met"
+    detail = f"go: exit {run.returncode}" + ("" if ran else ", no tests ran")
+    return CheckResult(check_id, "tests", status, detail, cmd, run.returncode, run.duration, _excerpt(run.output),
+                       str(log_path)), cases or None
 
 
 def run_check(node: Node, *, cwd: Path, env: dict[str, str], name_status: list[tuple[str, str]], subdir: str,

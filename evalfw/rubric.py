@@ -76,7 +76,7 @@ _CHECK_KIND_KEYS = {
     "cmd": {"cwd", "copy"},
     "run": {"cwd", "copy", "exit", "stdin", "stdout", "stdout_file", "stdout_contains", "stdout_not_contains",
             "stderr_contains", "stderr_not_contains", "precondition"},
-    "tests": {"cwd", "copy", "framework", "python", "args"},
+    "tests": {"cwd", "copy", "framework", "python", "args", "runner"},
     "unchanged": set(),
 }
 TEST_FRAMEWORKS = ("auto", "pytest", "unittest", "maven", "gradle", "go")
