@@ -79,6 +79,7 @@ evalfw models                             # list model ids and parameters
 | `--keep-workspace` | off | Keep the workspace clone after the run |
 | `--isolation` | `bwrap` | Executor sandbox (see *Executor isolation*); `none` lets the executor read rubrics and hidden tests |
 | `--sandbox-rw PATH`, `--sandbox-ro PATH` | none | Extra paths the sandboxed executor may write / read, repeatable |
+| `--sandbox-env NAME` | none | Extra environment variable the sandboxed executor keeps (name or `*` pattern), repeatable |
 | `--pc-host` | `$PC_HOST` | niva-agent only: the Prism Central to evaluate against (`HOST` or `HOST:PORT`) |
 | `--setting-sources` | none | Cursor only: load ambient Cursor rules/skills (`project,user,...`); off for reproducibility |
 | `--no-preamble` | off | Send the prompt verbatim (default prepends a short "work non-interactively" note) |
@@ -272,6 +273,19 @@ directories, `expected.md`, your source repo, other runs' clones, and the rest o
 would re-expose one of these (e.g. a `PATH` entry whose parent holds a task directory) is dropped
 with a warning. `report.json` records the sandbox under `isolation`.
 
+**Environment.** The executor does not inherit your shell's environment. Every variable is removed
+except an allowlist: basics (`PATH`, `HOME`, `USER`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, `XDG_*`),
+proxy and CA settings (`https_proxy`, `NO_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, ...),
+toolchain settings (`JAVA_HOME`, `MAVEN_OPTS`, `GOPATH`, `GOPROXY`, `CARGO_HOME`, `NVM_DIR`, ...), and
+what the harness itself needs (`CURSOR_SDK_*`; for OpenCode `OPENCODE_*`, `OPENCODE_AUTH_FILE`,
+`HARNESS_DEVICE_ID`). So `GIT_TOKEN`, `SSHPASS`, `PC_PASSWORD`, OAuth secrets and the MCP tokens
+that `nutanix-harness` loads from `mcp.env` never reach the agent. Add a variable with
+`--sandbox-env NAME` or `$EVALFW_SANDBOX_ENV` (comma-separated). A credential-like name (containing
+`PASS`, `TOKEN`, `SECRET`, `KEY`, `CRED`, `AUTH`, `COOKIE` or `SESSION`) passes only when named exactly,
+never through a pattern. The wrapper script applies the filter before bwrap starts, so no value
+appears on a command line. A raw `opencode` binary that reads a provider key from the environment
+(e.g. `ANTHROPIC_API_KEY`) needs it added this way.
+
 How each harness is wrapped:
 - **cursor**: the executor gets its own `cursor-sdk-bridge` process launched under bwrap (the bridge
   runs the agent's tools). The judge keeps the normal, unsandboxed bridge.
@@ -422,16 +436,17 @@ agent whose result is its answer rather than a change to the workspace.
 
 ## Caveats
 
-- **The sandbox hides files, nothing more.** The network stays open (the model API needs it), so an
-  executor could fetch an upstream fix (the leak scan flags `git fetch`, `curl`, `gh`); the kernel is
+- **The sandbox hides files and credentials, nothing more.** The network stays open (the model API
+  and package registries need it), so an executor could still fetch a fix from a source that needs
+  no login, such as public GitHub (the leak scan flags `git fetch`, `curl`, `gh`); the kernel is
   shared. It keeps a curious agent away from the answers; it is not a boundary against
   hostile code, so don't evaluate untrusted prompts. With `--isolation none` the executor can read
   everything you can, including task directories and run outputs.
 - Keep task directories out of the evaluated repo: files committed there are in the clone, sandbox
   or not. Likewise, the clone holds HEAD's history: if HEAD's ancestry contains the answer (a task
   that re-does a reverted change), the executor can find it.
-- OpenCode's state directory (its session database, including earlier executor sessions) is bound
-  read-write because OpenCode needs it.
+- OpenCode's state directory (its session database, including earlier executor sessions, and the
+  gateway key in its auth file) is bound read-write because OpenCode needs it.
 - Git-ignored files (`node_modules`, `.venv`, build output) are not in the clone; the judge is told
   to treat missing dependencies as an environment issue. Submodules are not initialized.
 - The clone is shallow by default; tools that need older history get it with `--git-history full`

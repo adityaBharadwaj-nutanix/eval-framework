@@ -124,6 +124,7 @@ class EvalConfig:
     sandbox_rw: list[Path] = field(default_factory=list)  # extra paths bound read-write
     sandbox_ro: list[Path] = field(default_factory=list)  # extra paths bound read-only
     trials: int = 1  # independent attempts at the task; >1 aggregates them (see evalfw.trials)
+    sandbox_env: list[str] = field(default_factory=list)  # extra environment variables passed through
 
     @property
     def threshold(self) -> float:
@@ -283,6 +284,7 @@ def _setup(cfg: EvalConfig) -> _Setup:
     if cfg.isolation == "bwrap":
         if harness.sandbox_support == SANDBOX_BWRAP:
             bwrap = sbmod.check_available()
+            sbmod.check_env_names([*cfg.sandbox_env, *sbmod.env_from_env()])
         elif harness.sandbox_support != SANDBOX_NOT_NEEDED:
             raise ConfigError(f"harness {harness.name!r} cannot run in a sandbox; pass --isolation none")
     elif cfg.isolation == "none" and harness.sandbox_support == SANDBOX_BWRAP:
@@ -506,7 +508,7 @@ def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str)
         st.sandbox = _make_sandbox(st)
         st.isolation = st.sandbox.to_dict()
         log(f"sandbox: bwrap ({len(st.sandbox.rw)} read-write, {len(st.sandbox.ro)} read-only paths; $HOME and run "
-            "outputs hidden)")
+            "outputs hidden, environment filtered)")
         for skipped in st.sandbox.skipped:
             msg = f"sandbox: not binding {skipped}"
             st.warnings.append(msg)
@@ -686,7 +688,7 @@ def _make_sandbox(st: _State) -> sbmod.Sandbox:
     ro = [*(Path(p).expanduser() for p in sbmod.DEFAULT_RO), *sbmod.path_tool_roots(home),
           *sbmod.paths_from_env(sbmod.RO_ENV), *cfg.sandbox_ro]
     return sbmod.Sandbox.build(scratch=ws.path.parent / SANDBOX_SCRATCH, rw=rw, ro=ro, hide=hide, home=home,
-                               bwrap=st.bwrap or "bwrap")
+                               bwrap=st.bwrap or "bwrap", env=[*sbmod.env_from_env(), *cfg.sandbox_env])
 
 
 def _run_checks(st: _State) -> None:
