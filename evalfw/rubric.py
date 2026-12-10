@@ -45,6 +45,7 @@ File format (``rubric.json``)::
          "prereqs": ["R0"], "gate": false,
          "check": {"cmd": "pytest -q \\"$EVALFW_VERIFY_DIR/test_x.py\\"", "timeout_s": 300,
                    "baseline": "fail"},     # fail: proves the task; pass: guards existing behaviour
+                                            # kinds: cmd | run | tests | unchanged (see evalfw/checks.py)
          "children": [ ...nodes... ]}
       ],
       "preferences": [{"id": "P1", "criterion": "..."}]
@@ -68,7 +69,17 @@ LEAF_STATUSES = ("met", "partially_met", "not_met", "unverifiable")
 STATUS_VALUE = {"met": 1.0, "partially_met": 0.5, "not_met": 0.0}
 _ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,39}$")
 _NODE_KEYS = {"id", "criterion", "weight", "type", "prereqs", "gate", "check", "children", "notes"}
-_CHECK_KEYS = {"cmd", "timeout_s", "unchanged", "baseline"}
+# Check kinds (exactly one per check) and the keys each one accepts besides the common ones.
+CHECK_KINDS = ("cmd", "run", "tests", "unchanged")
+_CHECK_COMMON_KEYS = {"timeout_s", "baseline"}
+_CHECK_KIND_KEYS = {
+    "cmd": {"cwd", "copy"},
+    "run": {"cwd", "copy", "exit", "stdin", "stdout", "stdout_file", "stdout_contains", "stdout_not_contains",
+            "stderr_contains", "stderr_not_contains", "precondition"},
+    "tests": {"cwd", "copy", "framework", "python", "args"},
+    "unchanged": set(),
+}
+TEST_FRAMEWORKS = ("auto", "pytest", "unittest", "maven", "gradle", "go")
 
 HOUSE_STANDARDS: list[dict[str, Any]] = [
     {"id": "H1", "weight": 3, "type": "behaves",
@@ -338,25 +349,72 @@ def _parse_check(raw: Any, where: str, errors: list[str]) -> dict[str, Any] | No
     if not isinstance(raw, dict):
         errors.append(f"{where}: 'check' must be an object or a command string")
         return None
-    unknown = set(raw) - _CHECK_KEYS
-    if unknown:
-        errors.append(f"{where}: unknown check keys {', '.join(sorted(unknown))}")
-    has_cmd, has_unchanged = "cmd" in raw, "unchanged" in raw
-    if has_cmd == has_unchanged:
-        errors.append(f"{where}: a check needs exactly one of 'cmd' or 'unchanged'")
+    kinds = [k for k in CHECK_KINDS if k in raw]
+    if len(kinds) != 1:
+        errors.append(f"{where}: a check needs exactly one of {', '.join(repr(k) for k in CHECK_KINDS)}")
         return None
-    if has_cmd and (not isinstance(raw["cmd"], str) or not raw["cmd"].strip()):
+    kind = kinds[0]
+    unknown = set(raw) - _CHECK_COMMON_KEYS - _CHECK_KIND_KEYS[kind] - {kind}
+    if unknown:
+        errors.append(f"{where}: unknown keys for a '{kind}' check: {', '.join(sorted(unknown))}")
+    if kind == "cmd" and (not isinstance(raw["cmd"], str) or not raw["cmd"].strip()):
         errors.append(f"{where}: check 'cmd' must be a non-empty string")
-    if has_unchanged and (
-        not isinstance(raw["unchanged"], list) or not raw["unchanged"] or not all(isinstance(g, str) for g in raw["unchanged"])
-    ):
+    if kind == "unchanged" and not _str_list(raw["unchanged"]):
         errors.append(f"{where}: check 'unchanged' must be a non-empty list of glob patterns")
+    if kind == "run":
+        _parse_run_check(raw, where, errors)
+    if kind == "tests":
+        if not (_str_list(raw["tests"]) or (isinstance(raw["tests"], str) and raw["tests"].strip())):
+            errors.append(f"{where}: check 'tests' must be a test selector or a list of them ('*' = the whole suite)")
+        if raw.get("framework", "auto") not in TEST_FRAMEWORKS:
+            errors.append(f"{where}: check 'framework' must be one of {', '.join(TEST_FRAMEWORKS)}")
+        if "python" in raw and not (isinstance(raw["python"], str) and raw["python"].strip()):
+            errors.append(f"{where}: check 'python' must be an interpreter command or path")
+        if "args" in raw and not isinstance(raw["args"], str):
+            errors.append(f"{where}: check 'args' must be a string of extra arguments for the test command")
+    if "cwd" in raw and not _relative_path(raw["cwd"]):
+        errors.append(f"{where}: check 'cwd' must be a relative path inside the workspace (no '..')")
+    if "copy" in raw and not (
+        isinstance(raw["copy"], dict) and raw["copy"]
+        and all(_relative_path(s) and _relative_path(d) for s, d in raw["copy"].items())
+    ):
+        errors.append(f"{where}: check 'copy' must map verify/ files to workspace paths, both relative (no '..')")
     if "timeout_s" in raw and (not isinstance(raw["timeout_s"], (int, float)) or raw["timeout_s"] <= 0):
         errors.append(f"{where}: check 'timeout_s' must be a positive number")
     if raw.get("baseline", "fail") not in ("fail", "pass"):
         errors.append(f"{where}: check 'baseline' must be 'fail' (proves the task, like FAIL_TO_PASS) "
                       "or 'pass' (guards existing behaviour, like PASS_TO_PASS)")
     return dict(raw)
+
+
+def _str_list(v: Any) -> bool:
+    return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x.strip() for x in v)
+
+
+def _str_or_list(v: Any) -> bool:
+    return (isinstance(v, str) and bool(v)) or _str_list(v)
+
+
+def _relative_path(p: Any) -> bool:
+    return isinstance(p, str) and bool(p.strip()) and not p.startswith("/") and ".." not in Path(p).parts
+
+
+def _parse_run_check(raw: dict[str, Any], where: str, errors: list[str]) -> None:
+    if not (_str_list(raw["run"]) or (isinstance(raw["run"], str) and raw["run"].strip())):
+        errors.append(f"{where}: check 'run' must be a command or a list of commands")
+    ex = raw.get("exit", 0)
+    if not (ex in ("zero", "nonzero") or (isinstance(ex, int) and not isinstance(ex, bool) and 0 <= ex <= 255)):
+        errors.append(f"{where}: check 'exit' must be an exit code (0-255), 'zero' or 'nonzero'")
+    if "stdout" in raw and "stdout_file" in raw:
+        errors.append(f"{where}: give at most one of 'stdout' and 'stdout_file'")
+    for key in ("stdin", "stdout"):
+        if key in raw and not isinstance(raw[key], str):
+            errors.append(f"{where}: check '{key}' must be a string")
+    if "stdout_file" in raw and not _relative_path(raw["stdout_file"]):
+        errors.append(f"{where}: check 'stdout_file' must be a path relative to verify/")
+    for key in ("stdout_contains", "stdout_not_contains", "stderr_contains", "stderr_not_contains", "precondition"):
+        if key in raw and not _str_or_list(raw[key]):
+            errors.append(f"{where}: check '{key}' must be a non-empty string or a list of them")
 
 
 def expected_baseline(node: Node) -> str:

@@ -163,10 +163,30 @@ read them. `examples/fizzbuzz/` is a complete example.
   relative to siblings.
 - **`prereqs`**: if a prerequisite ends `not_met`, the node is `blocked` and scores 0.
 - **`gate: true`**: if the node is not met, the verdict is FAIL whatever the score.
-- **Checks**: `{"cmd": "...", "timeout_s": 600, "baseline": "fail"}` runs in bash in the executor's
-  directory; exit 0 = met, 126/127 = unverifiable (environment), anything else = not met.
-  `{"unchanged": ["tests/**"]}` fails if the executor modified, deleted or renamed a pre-existing
-  matching file (new files are fine), e.g. to stop "fixing" the tests instead of the code.
+- **Checks** come in four kinds. The first three run in bash in the executor's directory; a command
+  that is not found (exit 126/127) makes the leaf unverifiable (an environment problem), not failed.
+  - `{"run": "python3 fizzbuzz.py 15", "stdout_file": "n15.txt"}`: run a command (or a list of them)
+    and compare what it does. Expectations: `exit` (`0` by default, a code, or `"nonzero"`), `stdin`,
+    `stdout` or `stdout_file` (exact output, line by line, trailing whitespace ignored; the file lives
+    in `verify/`), `stdout_contains`, `stdout_not_contains`, `stderr_contains`, `stderr_not_contains`
+    (a string or a list). `precondition`: commands that must succeed first. Error-path checks need
+    one, because running a program that does not exist also "fails with a message":
+    `{"run": ["python3 fizzbuzz.py abc"], "exit": "nonzero", "stderr_not_contains": "Traceback", "precondition": "python3 fizzbuzz.py 3"}`.
+  - `{"tests": ["tests/test_x.py::test_y"]}`: these tests pass (`"*"` = the whole suite). The framework
+    is detected from the selectors and build files (`pytest`, else `unittest`; `maven`, `gradle`, `go`)
+    or set with `framework`; `python` picks the interpreter; `args` adds arguments to the test command
+    (e.g. `"-o -pl core,web"` to build only some Maven modules). Go selectors: `./pkg/...`,
+    `./pkg:TestRegex` or `TestRegex`. A run in which no test ran (a wrong name) is not met.
+  - `{"unchanged": ["tests/**"]}`: fails if the executor modified, deleted or renamed a pre-existing
+    matching file (new files are fine), e.g. to stop "fixing" the tests instead of the code.
+  - `{"cmd": "...", "timeout_s": 600, "baseline": "fail"}`: any bash command; exit 0 = met. Use it
+    when the kinds above cannot express the check.
+
+  `cmd`, `run` and `tests` also take `cwd` (a workspace directory to run in, e.g. one Maven module) and
+  `copy`: `{"copy": {"test_hidden.py": "tests/test_hidden.py"}, "tests": "tests/test_hidden.py"}`
+  places a hidden `verify/` file in the repo for that check only, so it runs with the repo's own test
+  setup (imports, `conftest.py`, Maven layout); it is removed afterwards, and a file the executor had
+  there is put back. Every kind takes `timeout_s` and `baseline`.
   `baseline` says what the check should do on the untouched workspace: `fail` if it proves the task
   (like SWE-bench's FAIL_TO_PASS), `pass` if it guards existing behaviour (PASS_TO_PASS).
 - **House standards** H1-H5 are added to every task: no regressions, stays in scope (and doesn't
