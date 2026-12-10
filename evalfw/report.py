@@ -242,6 +242,7 @@ def render_markdown(r: dict[str, Any]) -> str:
          f"| Expected outcomes | {'provided by user' if r['task']['expected_provided'] else 'not provided; derived by judge'} |"),
         *([f"| Prism Central | `{cfg['pc_host']}` |"] if cfg.get("pc_host") else []),
         f"| {'Agent under test' if answer_mode else 'Workspace'} | `{r['workspace'].get('source_root', '')}` @ `{r['workspace'].get('source_head', '')[:12]}`"
+        + _pinned(r["workspace"])
         + (" + uncommitted changes" if r["workspace"].get("carried_tracked_changes") or r["workspace"].get("carried_untracked_files") else "")
         + _history(r["workspace"])
         + " |",
@@ -375,6 +376,12 @@ _LEAK_KINDS = {
     "network": "Network fetch",
     "content": "Hidden text seen",
 }
+
+
+def _pinned(ws: dict[str, Any]) -> str:
+    if not ws.get("pinned"):
+        return ""
+    return " (task base, from task.json" + (", + setup patches)" if ws.get("setup_patches") else ")")
 
 
 def _history(ws: dict[str, Any]) -> str:
@@ -570,7 +577,7 @@ def render_trials_markdown(r: dict[str, Any]) -> str:
          f"| Expected outcomes | {'provided by user' if task.get('expected_provided') else 'not provided; derived by judge'} |"),
         *([f"| Prism Central | `{cfg['pc_host']}` |"] if cfg.get("pc_host") else []),
         f"| {'Agent under test' if answer_mode else 'Workspace'} | `{ws.get('source_root', '')}` @ "
-        f"`{ws.get('source_head', '')[:12]}`" + _history(ws) + " (every trial in a fresh clone) |",
+        f"`{ws.get('source_head', '')[:12]}`" + _pinned(ws) + _history(ws) + " (every trial in a fresh clone) |",
         f"| Wall time | {r['wall_time_s']:.0f}s |",
         "",
     ]

@@ -256,6 +256,8 @@ def _setup(cfg: EvalConfig) -> _Setup:
         raise ConfigError("--trials must be at least 1")
     prompt, expected, warnings = _read_inputs(cfg)
     repo_root = wsmod.resolve_repo(cfg.workspace)[0]  # fail fast before any API call or run dir
+    if cfg.task is not None and cfg.task.pin is not None:
+        wsmod.resolve_pin(cfg.workspace, cfg.task.pin)  # the base commit must be in the repo
     if cfg.task is not None:
         hint = visibility_warning(cfg.task, repo_root)
         if hint:
@@ -496,14 +498,18 @@ def _pipeline(st: _State, harness: Harness, judge_harness: Harness, prompt: str)
     #    branches of the source repo in git.
     st.wt_dest = wsmod.new_worktree_dest(cfg.workspace, st.wt_root)
     st.ws = wsmod.prepare(cfg.workspace, st.wt_dest, carry_uncommitted=cfg.carry_uncommitted,
-                          history_depth=cfg.history_depth)
+                          history_depth=cfg.history_depth, pin=cfg.task.pin if cfg.task else None)
     carried = []
     if st.ws.carried_tracked_changes:
         carried.append("tracked changes")
     if st.ws.carried_untracked_files:
         carried.append(f"{st.ws.carried_untracked_files} untracked files")
     depth = f"{cfg.history_depth} commits of history" if cfg.history_depth else "full history"
-    log(f"workspace cloned to {st.ws.path} ({depth}; baseline {st.ws.baseline[:12]}{'; carried ' + ', '.join(carried) if carried else ''})")
+    origin = ""
+    if st.ws.pinned:
+        origin = f"; task base {st.ws.source_head[:12]}" + (" + setup patches" if st.ws.setup_patches else "")
+    log(f"workspace cloned to {st.ws.path} ({depth}; baseline {st.ws.baseline[:12]}{origin}"
+        f"{'; carried ' + ', '.join(carried) if carried else ''})")
     if st.bwrap is not None:
         st.sandbox = _make_sandbox(st)
         st.isolation = st.sandbox.to_dict()
@@ -703,7 +709,7 @@ def _run_checks(st: _State) -> None:
         return
     log(f"checks: running {len(nodes)} deterministic check(s)")
     env = checksmod.check_env(verify_dir=verify_dir, workspace=ws.agent_cwd, worktree=ws.path, baseline=ws.baseline,
-                              run_dir=st.run_dir)
+                              run_dir=st.run_dir, extra=task.environment.check_env() if task.environment else None)
 
     def on_result(r: checksmod.CheckResult) -> None:
         log(f"{r.id}: {r.status} ({r.detail})", tag="check")

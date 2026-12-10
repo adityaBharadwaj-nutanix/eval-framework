@@ -19,14 +19,14 @@ from __future__ import annotations
 import shutil
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from evalfw import checks as checksmod
 from evalfw import workspace as wsmod
 from evalfw.harness.base import Harness, HarnessError, ModelSpec, SessionConfig
 from evalfw.judge.schema import JudgeOutputError, extract_json
-from evalfw.rubric import HOUSE_STANDARDS, NODE_TYPES, RubricError, expected_baseline, parse_rubric
-from evalfw.task import EXPECTED, PROMPT, REFERENCE, RUBRIC, Task, load_task
+from evalfw.rubric import HOUSE_STANDARDS, NODE_TYPES, expected_baseline, parse_rubric
+from evalfw.task import EXPECTED, PROMPT, REFERENCE, REVIEW, RUBRIC, TASK_JSON, Task, load_task
 from evalfw.util import log, slugify, truncate, write_json, write_text
 
 # ---------------------------------------------------------------------------
@@ -38,6 +38,12 @@ def lint(task: Task) -> list[str]:
     r = task.rubric
     if r.draft:
         warnings.append('rubric is marked "draft": true; review it and remove the flag before using it for runs')
+    if (task.dir / REVIEW).is_file():
+        warnings.append(f"{REVIEW} is still there: work through it, then delete it")
+    if task.meta:
+        base = task.meta["source"]["base"]
+        if len(base) < 40:
+            warnings.append(f"{TASK_JSON}: base {base} is abbreviated; use the full commit id so it stays unambiguous")
     if r.kind == "answer":
         if task.reference_patch is not None:
             warnings.append(f"{REFERENCE} is ignored for answer rubrics (the agent answers; it does not change code)")
@@ -47,6 +53,10 @@ def lint(task: Task) -> list[str]:
         if leaf.group == "requirements" and leaf.graded_by == "judge" and leaf.type in ("executes", "behaves"):
             warnings.append(f"{leaf.id} [{leaf.type}] is judge-graded; consider a deterministic check (a hidden test in verify/)")
         warnings += [f"{leaf.id}: {w}" for w in _verify_refs_missing(leaf.check or {}, task.verify_dir)]
+        runner = (leaf.check or {}).get("runner")
+        if runner == "environment" and not (task.environment and task.environment.test_runner):
+            warnings.append(f"{leaf.id}: check uses the environment's test runner, but the task's environment profile "
+                            "has none (task.json \"environment\")")
     if not r.check_leaves():
         warnings.append("no deterministic checks: every leaf depends on the judge")
     return warnings
@@ -54,7 +64,8 @@ def lint(task: Task) -> list[str]:
 
 def _verify_refs_missing(check: dict[str, Any], verify_dir: Path | None) -> list[str]:
     """Problems with the verify/ files a check refers to."""
-    files = [*(check.get("copy") or {}), *([check["stdout_file"]] if "stdout_file" in check else [])]
+    files = [*(check.get("copy") or {}), *([check["stdout_file"]] if "stdout_file" in check else []),
+             *([check["runner"]] if check.get("runner") not in (None, "environment") else [])]
     commands = [check.get(k) for k in ("cmd", "run", "tests", "precondition")]
     uses_var = any("$EVALFW_VERIFY_DIR" in c or "${EVALFW_VERIFY_DIR}" in c
                    for v in commands if v for c in ([v] if isinstance(v, str) else v))
@@ -64,7 +75,8 @@ def _verify_refs_missing(check: dict[str, Any], verify_dir: Path | None) -> list
 
 
 def _run_all(task: Task, ws: wsmod.Workspace, name_status: list, log_dir: Path, verify: Path | None) -> dict[str, Any]:
-    env = checksmod.check_env(verify_dir=verify, workspace=ws.agent_cwd, worktree=ws.path, baseline=ws.baseline)
+    env = checksmod.check_env(verify_dir=verify, workspace=ws.agent_cwd, worktree=ws.path, baseline=ws.baseline,
+                              extra=task.environment.check_env() if task.environment else None)
     results = checksmod.run_checks(
         task.rubric.check_leaves(), cwd=ws.agent_cwd, env=env, name_status=name_status, subdir=ws.source_subdir,
         log_dir=log_dir,
@@ -77,6 +89,10 @@ def validate(task: Task, workspace: Path | None, out_dir: Path, *, carry_uncommi
     r = task.rubric
     ok = True
     L = [f"# Task validation: {task.name}", "", f"Rubric `{r.title}` (hash `{r.hash}`) parsed OK.", ""]
+    if task.pin is not None:
+        L += [f"Pinned to base `{task.pin.base[:12]}`" + (f", workdir `{task.pin.workdir}`" if task.pin.workdir else "")
+              + (" + setup.patch" if task.setup_patch else "")
+              + (f", environment `{task.environment.name}`" if task.environment else "") + f" ({TASK_JSON}).", ""]
     leaves = r.leaves(include_preferences=False)
     L += [
         f"- Requirement leaves: {sum(1 for n in leaves if n.group == 'requirements')}"
@@ -102,7 +118,7 @@ def validate(task: Task, workspace: Path | None, out_dir: Path, *, carry_uncommi
         if task.verify_dir is not None:
             verify = out_dir / "verify"
             shutil.copytree(task.verify_dir, verify)
-        base_ws = wsmod.prepare(workspace, out_dir / "baseline-ws", carry_uncommitted=carry_uncommitted)
+        base_ws = wsmod.prepare(workspace, out_dir / "baseline-ws", carry_uncommitted=carry_uncommitted, pin=task.pin)
         try:
             log("validate: running checks on the untouched workspace")
             base = _run_all(task, base_ws, [], out_dir / "logs-baseline", verify)
@@ -111,7 +127,8 @@ def validate(task: Task, workspace: Path | None, out_dir: Path, *, carry_uncommi
         ref: dict[str, Any] = {}
         ref_error = None
         if task.reference_patch is not None:
-            ref_ws = wsmod.prepare(workspace, out_dir / "reference-ws", carry_uncommitted=carry_uncommitted)
+            ref_ws = wsmod.prepare(workspace, out_dir / "reference-ws", carry_uncommitted=carry_uncommitted,
+                                   pin=task.pin)
             try:
                 wsmod.apply_patch(ref_ws.agent_cwd, task.reference_patch)
                 changes = wsmod.capture_changes(ref_ws, out_dir / "reference-evidence")
@@ -265,6 +282,31 @@ schema (comments are explanatory only, do not include them):
 """
 
 
+def ask_json(session: Any, text: str, timeout_s: float, accept: Callable[[dict[str, Any]], Any], *,
+             what: str = "answer", attempts: int = 3) -> tuple[Any, str | None]:
+    """Send ``text``; parse the JSON object in the reply and return ``(accept(obj), None)``.
+
+    ``accept`` raises ValueError (e.g. RubricError) when the object cannot be used; the agent is
+    then shown the error and asked again, up to ``attempts`` replies. Returns ``(None, error)`` if
+    no reply was accepted."""
+    turn = session.send(text, timeout_s)
+    error = None
+    for attempt in range(attempts):
+        try:
+            return accept(extract_json(turn.final_text)), None
+        except (JudgeOutputError, ValueError) as e:
+            error = str(e)
+        if attempt == attempts - 1 or (not turn.ok and not turn.final_text):
+            break
+        log(f"draft {what} invalid ({truncate(error, 300)}); asking for a fix", tag="draft")
+        turn = session.send(
+            f"Your {what} could not be used:\n{error}\n\nReply again with ONLY the complete, fixed JSON object "
+            "in a single ```json fenced block. Do not run any more commands.", min(300, timeout_s))
+    if error is None and not turn.ok:
+        error = turn.error or turn.status
+    return None, error
+
+
 def draft(
     harness: Harness,
     model: ModelSpec,
@@ -290,27 +332,17 @@ def draft(
         text = _draft_prompt(prompt, notes, reference, ws.agent_cwd)
         cfg = SessionConfig(role="rubric-drafter", cwd=ws.agent_cwd, model=model,
                             transcript_path=work / "transcript.jsonl", read_only=True)
+
+        def accept(obj: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+            rubric_raw = obj.get("rubric")
+            rubric_raw = dict(rubric_raw) if isinstance(rubric_raw, dict) else rubric_raw
+            if isinstance(rubric_raw, dict):
+                rubric_raw["draft"] = True
+            parse_rubric(rubric_raw)
+            return obj, rubric_raw
+
         with harness.open_session(cfg) as session:
-            turn = session.send(text, timeout_s)
-            result, error = None, None
-            for attempt in range(3):
-                try:
-                    obj = extract_json(turn.final_text)
-                    rubric_raw = obj.get("rubric")
-                    rubric_raw = dict(rubric_raw) if isinstance(rubric_raw, dict) else rubric_raw
-                    if isinstance(rubric_raw, dict):
-                        rubric_raw["draft"] = True
-                    parse_rubric(rubric_raw)
-                    result = (obj, rubric_raw)
-                    break
-                except (JudgeOutputError, RubricError) as e:
-                    error = str(e)
-                if attempt == 2 or (not turn.ok and not turn.final_text):
-                    break
-                log(f"draft rubric invalid ({truncate(error, 300)}); asking for a fix", tag="draft")
-                turn = session.send(
-                    f"Your rubric could not be used:\n{error}\n\nReply again with ONLY the complete, fixed JSON object "
-                    "in a single ```json fenced block. Do not run any more commands.", min(300, timeout_s))
+            result, error = ask_json(session, text, timeout_s, accept, what="rubric")
     except HarnessError as e:
         raise ValueError(f"could not start the drafting agent: {e}") from None
     finally:
@@ -345,4 +377,4 @@ def default_validate_dir(task: Task) -> Path:
     return Path("~/.evalfw/validate").expanduser() / f"{time.strftime('%Y%m%d-%H%M%S')}-{slugify(task.name)}"
 
 
-__all__ = ["validate", "draft", "lint", "default_validate_dir"]
+__all__ = ["validate", "draft", "lint", "default_validate_dir", "ask_json"]

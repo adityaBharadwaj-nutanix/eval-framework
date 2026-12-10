@@ -623,6 +623,8 @@ def _run(r: dict[str, Any]) -> Section:
     src = f'<code>{e(ws.get("source_root", ""))}</code> @ <code>{e((ws.get("source_head") or "")[:12])}</code>'
     if ws.get("source_branch"):
         src += f' <span class="muted">({e(ws["source_branch"])})</span>'
+    if ws.get("pinned"):
+        src += ' <span class="tag">task base' + (" + setup patches" if ws.get("setup_patches") else "") + '</span>'
     if ws.get("carried_tracked_changes") or ws.get("carried_untracked_files"):
         src += ' <span class="tag">+ uncommitted changes</span>'
     if ws.get("method") == "clone" and ws.get("history_depth") is not None:
